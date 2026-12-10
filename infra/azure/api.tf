@@ -1,0 +1,110 @@
+# ---------------------------------------------------------------------------
+# Logs: Container Apps -> Azure Monitor -> diagnostic setting -> Log Analytics.
+# The environment is NOT linked to the workspace directly: on every refresh the
+# direct link lists workspaces across the whole subscription, which the GitHub
+# identities cannot do, so every plan would show a change that never goes away.
+# ---------------------------------------------------------------------------
+resource "azurerm_log_analytics_workspace" "logs" {
+  name                = "log-cloudshop"
+  resource_group_name = data.azurerm_resource_group.app.name
+  location            = data.azurerm_resource_group.app.location
+  sku                 = "PerGB2018"
+  retention_in_days   = 30
+  daily_quota_gb      = 0.1 # cost cap: ingestion stops for the day after 100 MB
+  tags                = local.tags
+}
+
+resource "azurerm_container_app_environment" "env" {
+  name                = "cae-cloudshop"
+  resource_group_name = data.azurerm_resource_group.app.name
+  location            = data.azurerm_resource_group.app.location
+  logs_destination    = "azure-monitor"
+  tags                = local.tags
+}
+
+resource "azurerm_monitor_diagnostic_setting" "env" {
+  name                           = "diag-cae-cloudshop"
+  target_resource_id             = azurerm_container_app_environment.env.id
+  log_analytics_workspace_id     = azurerm_log_analytics_workspace.logs.id
+  log_analytics_destination_type = "Dedicated" # tables ContainerAppConsoleLogs / ContainerAppSystemLogs
+
+  enabled_log {
+    category = "ContainerAppConsoleLogs"
+  }
+
+  enabled_log {
+    category = "ContainerAppSystemLogs"
+  }
+}
+
+# ---------------------------------------------------------------------------
+# The API. Its own identity is attached now and used from Step 3 (Entra -> AWS).
+# ---------------------------------------------------------------------------
+resource "azurerm_user_assigned_identity" "api" {
+  name                = "id-cloudshop-api"
+  resource_group_name = data.azurerm_resource_group.app.name
+  location            = data.azurerm_resource_group.app.location
+  tags                = local.tags
+}
+
+resource "azurerm_container_app" "api" {
+  name                         = "ca-cloudshop-api"
+  resource_group_name          = data.azurerm_resource_group.app.name
+  container_app_environment_id = azurerm_container_app_environment.env.id
+  revision_mode                = "Single"
+  tags                         = local.tags
+
+  identity {
+    type         = "UserAssigned"
+    identity_ids = [azurerm_user_assigned_identity.api.id]
+  }
+
+  template {
+    min_replicas = 0 # scale to zero: no cost while idle
+    max_replicas = 1
+
+    container {
+      name   = "api"
+      image  = var.api_image
+      cpu    = 0.25
+      memory = "0.5Gi"
+
+      env {
+        name  = "APP_CORS_ALLOWED_ORIGINS"
+        value = "https://${azurerm_static_web_app.web.default_host_name}"
+      }
+
+      # A cold JVM at 0.25 vCPU is slow: allow up to 2 minutes (24 x 5 s) to start.
+      startup_probe {
+        transport               = "HTTP"
+        port                    = 8080
+        path                    = "/health"
+        interval_seconds        = 5
+        failure_count_threshold = 24
+      }
+
+      liveness_probe {
+        transport = "HTTP"
+        port      = 8080
+        path      = "/health"
+      }
+
+      readiness_probe {
+        transport = "HTTP"
+        port      = 8080
+        path      = "/health"
+      }
+    }
+  }
+
+  ingress {
+    external_enabled           = true
+    target_port                = 8080
+    allow_insecure_connections = false
+
+    traffic_weight {
+      latest_revision = true
+      percentage      = 100
+    }
+  }
+}

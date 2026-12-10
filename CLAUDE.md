@@ -77,4 +77,27 @@ Backend (`backend/`):
 Lambda (`functions/receipt/`):
 - `cd functions/receipt && ./mvnw verify`: compile, run the tests, build the shaded jar `target/receipt.jar` (handler `io.github.haleshin.cloudshop.receipt.ReceiptHandler::handleRequest`). The jar is reproducible: the same sources give the same SHA-256.
 
+Frontend (`frontend/`, Node 24, Angular 22.3):
+- `cd frontend && npm ci`: install exactly what `package-lock.json` says.
+- `npx ng test --watch=false`: unit tests, headless (Vitest + jsdom, no browser needed).
+- `npx ng build`: production build into `dist/frontend/browser` (includes `config.json` and `staticwebapp.config.json`).
+- `npx ng serve`, then open http://localhost:4200. Start the backend container first; `public/config.json` points the page at `http://localhost:8080`.
+
+Azure stack (`infra/azure/`):
+- `terraform fmt -check -recursive infra`, then in `infra/azure`: `terraform init -backend=false && terraform validate`.
+- tflint without installing it (plugins cached outside the repo): `docker run --rm -v "$PWD":/data -w /data -v ~/.cache/tflint:/plugins -e TFLINT_PLUGIN_DIR=/plugins ghcr.io/terraform-linters/tflint:v0.66.0 --init`, then the same command without `--init`.
+- checkov: see "Repo-wide checks" (3.4.14 has no checks for most of these resource types, so few results here is normal).
+- A real plan is run by Ozan only: "Run a plan from your laptop" in `docs/step-2-walking-skeleton.md`.
+
+AWS stack (`infra/aws/`):
+- In `infra/aws`: `terraform init -backend=false && terraform validate`.
+- tflint: the same Docker command as for the Azure stack, run in `infra/aws` (aws rule set 0.50.0). checkov: see "Repo-wide checks" (8 inline skips here, each with a reason).
+- A real plan is run by Ozan only: "Run a plan from your laptop (AWS)" in `docs/step-2-walking-skeleton.md`.
+- `terraform fmt -check -recursive infra` also flags the gitignored `infra/bootstrap/aws/terraform.tfvars` on the laptop; CI never sees that file.
+
+Repo-wide checks (run from the repo root; `pr.yml` job `iac` runs the same, with the images pinned by digest):
+- checkov: `docker run --rm -v "$PWD":/tf:ro -w /tf bridgecrew/checkov:3.4.14 --config-file .checkov.yaml`. Scans Terraform (both stacks and the bootstrap), the Dockerfile and the workflows. Expected: 0 failed, 19 skipped, all inline with a reason. Never add repo-wide skips to `.checkov.yaml`.
+- actionlint (with shellcheck for the `run:` scripts): `docker run --rm -v "$PWD":/repo:ro -w /repo rhysd/actionlint:1.7.12 -color`. Expected: no output. It doesn't know every action's inputs (e.g. `Azure/static-web-apps-deploy`): check those against the pinned `action.yml`.
+- Pin a new action: `git ls-remote https://github.com/<owner>/<repo> refs/tags/<tag> 'refs/tags/<tag>^{}'`. Use the `^{}` (peeled) commit if present, and write `@<sha> # <tag>`.
+
 <!-- Add build/test commands here as slices create them. -->

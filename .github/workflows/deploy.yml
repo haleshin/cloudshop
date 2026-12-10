@@ -1,0 +1,310 @@
+name: deploy
+
+# Every push to main (and a manual run from the Actions tab):
+#   build   test everything, push the API image to GHCR, keep the Lambda jar and
+#           the built SPA as workflow artifacts
+#   deploy  waits for approval on the prod environment, then:
+#           Azure plan + apply -> AWS plan + apply -> config.json -> SPA upload -> smoke tests
+# Only this workflow changes the cloud.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time, and a running deploy is never cancelled halfway through
+# an apply. A newer push waits; if several are waiting, only the newest runs.
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash # = bash -eo pipefail
+
+env:
+  TERRAFORM_VERSION: 1.17.3
+  IMAGE_REPO: ghcr.io/haleshin/cloudshop-api
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write # push the image to GHCR with the workflow's own token
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    env:
+      NG_CLI_ANALYTICS: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: |
+            backend/pom.xml
+            functions/receipt/pom.xml
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Backend - test and package
+        working-directory: backend
+        run: ./mvnw -B -ntp verify
+
+      - name: Lambda - test and build the jar
+        working-directory: functions/receipt
+        run: ./mvnw -B -ntp verify
+
+      - name: Frontend - test and build
+        working-directory: frontend
+        run: |
+          npm ci
+          npx ng test --watch=false
+          npx ng build
+
+      - name: Build and push the API image
+        id: image
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          SHA: ${{ github.sha }}
+        run: |
+          image="$IMAGE_REPO:$SHA"
+          docker build --tag "$image" backend
+          echo "$GHCR_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          docker push "$image"
+          docker logout ghcr.io
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      # Kept for 7 days, in case the prod approval waits.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: receipt-jar
+          path: functions/receipt/target/receipt.jar
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-dist
+          path: frontend/dist/frontend/browser
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main' # a manual run from another branch never deploys
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: prod # required reviewer; the OIDC subject becomes repo:<owner>/<repo>:environment:prod
+      url: ${{ steps.azure.outputs.web_url }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      ARM_USE_OIDC: "true" # Terraform gets fresh Azure tokens itself, however long the job runs
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID_DEPLOY }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_resource_group_name: ${{ vars.AZURE_APP_RESOURCE_GROUP }}
+      TF_VAR_api_image: ${{ needs.build.outputs.image }}
+      TF_VAR_app_permissions_boundary_arn: ${{ vars.AWS_APP_BOUNDARY_ARN }}
+      TF_VAR_lambda_jar_path: ../../functions/receipt/target/receipt.jar
+      TF_VAR_azure_tfstate_account: ${{ vars.AZURE_TFSTATE_ACCOUNT }}
+      TF_VAR_azure_tfstate_container: ${{ vars.AZURE_TFSTATE_CONTAINER }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: receipt-jar
+          path: functions/receipt/target
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: web-dist
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      # ---- Azure first: the AWS stack reads its outputs ----------------------
+      # The plan file stays on this runner and is applied exactly as planned.
+      - name: Azure - plan
+        working-directory: infra/azure
+        env:
+          TFSTATE_ACCOUNT: ${{ vars.AZURE_TFSTATE_ACCOUNT }}
+          TFSTATE_CONTAINER: ${{ vars.AZURE_TFSTATE_CONTAINER }}
+        run: |
+          terraform init \
+            -backend-config="storage_account_name=$TFSTATE_ACCOUNT" \
+            -backend-config="container_name=$TFSTATE_CONTAINER"
+          terraform plan -lock-timeout=5m -out=azure.tfplan
+
+      - name: Azure - apply
+        working-directory: infra/azure
+        run: |
+          terraform apply -lock-timeout=5m azure.tfplan
+          rm -f azure.tfplan
+
+      - name: Azure - read the outputs
+        id: azure
+        working-directory: infra/azure
+        run: |
+          api_url=$(terraform output -raw api_url)
+          web_url=$(terraform output -raw static_web_app_url)
+          swa_name=$(terraform output -raw static_web_app_name)
+          {
+            echo "api_url=$api_url"
+            echo "web_url=$web_url"
+            echo "swa_name=$swa_name"
+          } >> "$GITHUB_OUTPUT"
+          echo "API: $api_url  Web: $web_url"
+
+      # ---- AWS -----------------------------------------------------------------
+      - name: AWS login (deploy role)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN_DEPLOY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: AWS - plan
+        working-directory: infra/aws
+        env:
+          TFSTATE_BUCKET: ${{ vars.AWS_TFSTATE_BUCKET }}
+        run: |
+          terraform init -backend-config="bucket=$TFSTATE_BUCKET"
+          terraform plan -lock-timeout=5m -out=aws.tfplan
+
+      - name: AWS - apply
+        id: aws
+        working-directory: infra/aws
+        run: |
+          terraform apply -lock-timeout=5m aws.tfplan
+          rm -f aws.tfplan
+          function_name=$(terraform output -raw receipt_function_name)
+          echo "function_name=$function_name" >> "$GITHUB_OUTPUT"
+
+      # ---- SPA -------------------------------------------------------------------
+      # One build works everywhere: only config.json differs.
+      - name: SPA - write config.json
+        env:
+          API_URL: ${{ steps.azure.outputs.api_url }}
+        run: |
+          jq -n --arg url "$API_URL" '{apiBaseUrl: $url}' > web-dist/config.json
+          cat web-dist/config.json
+
+      - name: Azure login (deploy identity)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID_DEPLOY }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # Fetched now, masked before anything could print it, never stored anywhere.
+      - name: SPA - fetch the deploy token
+        id: swa
+        env:
+          SWA_NAME: ${{ steps.azure.outputs.swa_name }}
+          RG: ${{ vars.AZURE_APP_RESOURCE_GROUP }}
+        run: |
+          token=$(az staticwebapp secrets list --name "$SWA_NAME" --resource-group "$RG" \
+            --query properties.apiKey --output tsv)
+          if [ -z "$token" ]; then
+            echo "::error::No deploy token for $SWA_NAME"
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+
+      # Uploads the prebuilt files as they are: no app build, and no api_location means no API.
+      # The action runs mcr.microsoft.com/appsvc/staticappsclient:stable, which cannot be pinned.
+      - name: SPA - deploy to Static Web Apps
+        uses: Azure/static-web-apps-deploy@1a947af9992250f3bc2e68ad0754c0b0c11566c9 # v1
+        with:
+          azure_static_web_apps_api_token: ${{ steps.swa.outputs.token }}
+          action: upload
+          app_location: web-dist
+          skip_app_build: true
+
+      # ---- Smoke tests -------------------------------------------------------------
+      # The API scales to zero: the first request starts a JVM (10-20 s, longer for a
+      # brand-new revision). Up to 18 tries, 10 s apart.
+      - name: Smoke test - API /health and CORS
+        env:
+          API_URL: ${{ steps.azure.outputs.api_url }}
+          WEB_URL: ${{ steps.azure.outputs.web_url }}
+        run: |
+          headers="$RUNNER_TEMP/health-headers.txt"
+          body="$RUNNER_TEMP/health-body.json"
+          for try in $(seq 1 18); do
+            if curl --silent --show-error --fail --max-time 20 \
+                 --header "Origin: $WEB_URL" --dump-header "$headers" --output "$body" \
+                 "$API_URL/health" \
+               && jq -e '.status == "UP"' "$body" > /dev/null; then
+              echo "API is UP (try $try)"
+              allowed=$(tr -d '\r' < "$headers" | awk -F': ' 'tolower($1) == "access-control-allow-origin" {print $2}')
+              if [ "$allowed" != "$WEB_URL" ]; then
+                echo "::error::CORS: expected Access-Control-Allow-Origin '$WEB_URL', got '$allowed'"
+                exit 1
+              fi
+              echo "CORS allows $allowed"
+              exit 0
+            fi
+            echo "Try $try: not up yet"
+            sleep 10
+          done
+          echo "::error::$API_URL/health did not answer UP"
+          exit 1
+
+      - name: Smoke test - SPA serves the new config.json
+        env:
+          API_URL: ${{ steps.azure.outputs.api_url }}
+          WEB_URL: ${{ steps.azure.outputs.web_url }}
+        run: |
+          for try in $(seq 1 12); do
+            if curl --silent --show-error --fail --max-time 15 "$WEB_URL/config.json" \
+               | jq -e --arg url "$API_URL" '.apiBaseUrl == $url' > /dev/null; then
+              echo "$WEB_URL points at $API_URL (try $try)"
+              exit 0
+            fi
+            echo "Try $try: not there yet"
+            sleep 10
+          done
+          echo "::error::$WEB_URL/config.json does not point at $API_URL"
+          exit 1
+
+      - name: Smoke test - invoke the Lambda
+        env:
+          FUNCTION_NAME: ${{ steps.aws.outputs.function_name }}
+        run: |
+          response="$RUNNER_TEMP/lambda-response.json"
+          aws lambda invoke --function-name "$FUNCTION_NAME" \
+            --cli-binary-format raw-in-base64-out --payload '{}' \
+            "$response" > "$RUNNER_TEMP/lambda-invoke.json"
+          cat "$RUNNER_TEMP/lambda-invoke.json" "$response"
+          if jq -e 'has("FunctionError")' "$RUNNER_TEMP/lambda-invoke.json" > /dev/null; then
+            echo "::error::$FUNCTION_NAME returned an error"
+            exit 1
+          fi
+          jq -e '.status == "ok"' "$response" > /dev/null
