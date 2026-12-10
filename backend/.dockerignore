@@ -1,0 +1,7 @@
+# Allow-list: send only what the build needs, so target/, IDE files and
+# anything secret never reach the build context.
+*
+!mvnw
+!pom.xml
+!.mvn/
+!src/

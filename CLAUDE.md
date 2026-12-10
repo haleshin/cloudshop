@@ -69,4 +69,12 @@ docs/                    one runbook per step
 
 ## Commands
 
+Backend (`backend/`):
+- `cd backend && ./mvnw verify`: compile, run the tests, build `target/cloudshop-api-*.jar`. The wrapper downloads Maven 3.10.2 on first use (checksum-verified).
+- `docker build -t cloudshop-api:dev backend`: build the image (run from the repo root).
+- `docker run --rm -p 8080:8080 cloudshop-api:dev`, then `curl localhost:8080/health` → `{"status":"UP"}`. Set CORS origins with `-e APP_CORS_ALLOWED_ORIGINS=https://a.example,https://b.example`.
+
+Lambda (`functions/receipt/`):
+- `cd functions/receipt && ./mvnw verify`: compile, run the tests, build the shaded jar `target/receipt.jar` (handler `io.github.haleshin.cloudshop.receipt.ReceiptHandler::handleRequest`). The jar is reproducible: the same sources give the same SHA-256.
+
 <!-- Add build/test commands here as slices create them. -->
