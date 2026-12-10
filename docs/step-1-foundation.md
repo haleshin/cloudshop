@@ -34,7 +34,7 @@ az login
 az account show --query "{subscription:id, tenant:tenantId, user:user.name}" --output table
 
 cd infra/bootstrap/azure
-cp terraform.tfvars.example terraform.tfvars   # fill in subscription_id, owner, github_owner, github_repo
+cp terraform.tfvars.example terraform.tfvars   # fill in subscription_id, owner, github_owner, github_repo, github_owner_id, github_repo_id
 terraform init
 terraform plan -out=bootstrap.tfplan           # read it: about 20 resources, nothing destroyed
 terraform apply bootstrap.tfplan
@@ -59,7 +59,7 @@ export AWS_PROFILE=cloudshop-tf        # PowerShell: $env:AWS_PROFILE = "cloudsh
 aws sts get-caller-identity            # must show your IAM user, not root
 
 cd infra/bootstrap/aws
-cp terraform.tfvars.example terraform.tfvars   # fill in owner, github_owner, github_repo
+cp terraform.tfvars.example terraform.tfvars   # fill in owner, github_owner, github_repo, github_owner_id, github_repo_id
 terraform init
 terraform plan -out=bootstrap.tfplan
 terraform apply bootstrap.tfplan
@@ -106,7 +106,7 @@ Optional: once both stores exist, you can move the bootstrap state into them. Ad
 
 | Message | Meaning | Fix |
 |---|---|---|
-| `AADSTS700213: No matching federated identity record found` | The GitHub token's subject does not match the identity | Check `github_owner`/`github_repo` spelling and case, the environment name, and that the job ran from a PR (plan) or the `prod` environment (deploy) |
+| `AADSTS700213: No matching federated identity record found` | The GitHub token's subject does not match the identity | The log prints the subject GitHub sent. Repositories created after 15 July 2026 send `repo:OWNER@OWNER_ID/REPO@REPO_ID:...`: set `github_owner_id` and `github_repo_id` (`gh api repos/OWNER/REPO --jq '{owner_id: .owner.id, repo_id: .id}'`). Also check name spelling and case, the environment name, and that the job ran from a PR (plan) or the `prod` environment (deploy) |
 | `Not authorized to perform sts:AssumeRoleWithWebIdentity` | Same, on AWS | Same checks; `aws iam get-role --role-name cloudshop-github-plan` shows the trust policy |
 | `Insufficient privileges` on `azuread_app_role_assignment` | Your user is not a Global Administrator | Entra ID → Roles and administrators: check your role |
 | `AuthorizationFailed` naming an action during a PR plan (later steps) | The plan role lacks a read action the provider needs | Add the action to `azurerm_role_definition.terraform_plan` and re-apply the bootstrap |

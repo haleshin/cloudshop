@@ -3,6 +3,11 @@ owner        = "ozan"
 github_owner = "your-github-username" # exactly as in https://github.com/<owner>/<repo>
 github_repo  = "cloudshop"
 
+# Repositories created after 15 July 2026 put numeric IDs in GitHub's OIDC subject.
+# gh api repos/<owner>/<repo> --jq '{owner_id: .owner.id, repo_id: .id}'
+github_owner_id = "12345678"
+github_repo_id  = "987654321"
+
 # Optional
 # name                        = "cloudshop"     # keep identical to the Azure bootstrap
 # region                      = "eu-central-1"

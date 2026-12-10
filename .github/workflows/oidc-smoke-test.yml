@@ -1,6 +1,6 @@
 name: oidc-smoke-test
 
-# Step 1 check: proves GitHub Actions can reach both clouds with no stored keys.
+# Step 1 check (test run): proves GitHub Actions can reach both clouds with no stored keys.
 #   - a pull request that touches this file      -> tests the two "plan" identities
 #   - Actions tab -> oidc-smoke-test -> Run workflow -> tests the two "deploy" identities
 #     (waits for your approval on the prod environment)

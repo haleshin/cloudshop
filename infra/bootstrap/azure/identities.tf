@@ -8,10 +8,18 @@
 # ---------------------------------------------------------------------------
 
 locals {
-  github_issuer      = "https://token.actions.githubusercontent.com"
-  github_audience    = ["api://AzureADTokenExchange"]
-  github_subject_pr  = "repo:${var.github_owner}/${var.github_repo}:pull_request"
-  github_subject_env = "repo:${var.github_owner}/${var.github_repo}:environment:${var.github_environment}"
+  github_issuer   = "https://token.actions.githubusercontent.com"
+  github_audience = ["api://AzureADTokenExchange"]
+
+  # GitHub's OIDC subject: repositories created after 15 July 2026 use the
+  # immutable format repo:OWNER@OWNER_ID/REPO@REPO_ID:..., older ones repo:OWNER/REPO:...
+  github_repo_path = (
+    var.github_owner_id == null
+    ? "${var.github_owner}/${var.github_repo}"
+    : "${var.github_owner}@${var.github_owner_id}/${var.github_repo}@${var.github_repo_id}"
+  )
+  github_subject_pr  = "repo:${local.github_repo_path}:pull_request"
+  github_subject_env = "repo:${local.github_repo_path}:environment:${var.github_environment}"
 }
 
 resource "azurerm_user_assigned_identity" "gh_plan" {
