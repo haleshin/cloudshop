@@ -30,6 +30,23 @@ variable "github_repo" {
   type        = string
 }
 
+variable "github_owner_id" {
+  description = "Numeric ID of the repository owner. Repositories created after 15 July 2026 put it in the OIDC subject (repo:OWNER@OWNER_ID/REPO@REPO_ID:...). gh api repos/OWNER/REPO --jq .owner.id. Leave null for older repositories that still use name-only subjects."
+  type        = string
+  default     = null
+}
+
+variable "github_repo_id" {
+  description = "Numeric ID of the repository (gh api repos/OWNER/REPO --jq .id). Set together with github_owner_id."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = (var.github_repo_id == null) == (var.github_owner_id == null)
+    error_message = "Set both github_owner_id and github_repo_id, or neither."
+  }
+}
+
 variable "github_environment" {
   description = "GitHub environment that gates deployments (required reviewer)."
   type        = string
