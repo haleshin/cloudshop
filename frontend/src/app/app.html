@@ -1,0 +1,14 @@
+<main>
+  <h1>Cloudshop</h1>
+  @switch (status()) {
+    @case ('checking') {
+      <p class="status">Checking API…</p>
+    }
+    @case ('ok') {
+      <p class="status ok">API status: ok</p>
+    }
+    @case ('unreachable') {
+      <p class="status down">API unreachable</p>
+    }
+  }
+</main>

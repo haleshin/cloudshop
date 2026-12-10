@@ -26,8 +26,8 @@ terraform {
 
 provider "azurerm" {
   features {}
-  subscription_id = var.subscription_id
-
+  subscription_id     = var.subscription_id
+  storage_use_azuread = true # A4: reach storage with Entra ID, not the account key
   # Register only what this project uses (Microsoft's least-privilege advice)
   # instead of the provider's default list.
   resource_provider_registrations = "none"

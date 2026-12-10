@@ -10,6 +10,10 @@ locals {
 # table is needed.
 # ---------------------------------------------------------------------------
 resource "aws_s3_bucket" "tfstate" {
+  #checkov:skip=CKV_AWS_144:No cross-region replica (a second bucket costs money); versioning covers lost or overwritten state.
+  #checkov:skip=CKV2_AWS_62:Nothing reacts to state-file events.
+  #checkov:skip=CKV_AWS_18:No access-log bucket (cost); only the two GitHub roles and the admin can reach this bucket.
+  #checkov:skip=CKV_AWS_145:SSE-S3 already encrypts at rest; KMS adds cost and key permissions on every state role.
   bucket = "${var.name}-tfstate-${local.account_id}"
 }
 

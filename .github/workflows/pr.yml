@@ -1,0 +1,302 @@
+name: pr
+
+# Every pull request to main:
+#   backend, lambda, frontend  build and test the three apps
+#   iac                        Terraform fmt/validate, tflint, checkov, actionlint
+#   plan                       plan both stacks with the read-only "plan" identities and
+#                              post both plans as one PR comment (updated on each push)
+# Nothing here changes the cloud, and no plan file is ever written: this repo is
+# public, and plan files can contain secrets.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to the same PR cancels the run that is still going. Safe, because the
+# plans below take no state lock (-lock=false), so a cancelled run leaves none behind.
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash # = bash -eo pipefail: a failing command in a pipe fails the step
+
+env:
+  TERRAFORM_VERSION: 1.17.3
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: backend/pom.xml
+
+      - name: Test and package
+        working-directory: backend
+        run: ./mvnw -B -ntp verify
+
+      - name: Build the image (not pushed)
+        run: docker build --tag cloudshop-api:pr backend
+
+  lambda:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: functions/receipt/pom.xml
+
+      - name: Test and build the jar
+        working-directory: functions/receipt
+        run: ./mvnw -B -ntp verify
+
+      # The plan job needs the jar: Terraform hashes it (source_code_hash).
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: receipt-jar
+          path: functions/receipt/target/receipt.jar
+          if-no-files-found: error
+          retention-days: 1
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      NG_CLI_ANALYTICS: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+      - run: npx ng test --watch=false
+      - run: npx ng build
+
+  iac:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # Same tools as on the laptop (see CLAUDE.md), each pinned to a digest.
+      TFLINT_IMAGE: ghcr.io/terraform-linters/tflint:v0.66.0@sha256:65b9944a9274c4989492c1d79998c2801664bf8a55fddb4bd3a9e6d73a006ddc
+      CHECKOV_IMAGE: bridgecrew/checkov:3.4.14@sha256:3f1d4443b31f76a125764803a786f1370a0fe84627d531e8890b7b5d35f73511
+      ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff infra
+
+      - name: terraform validate
+        run: |
+          for stack in infra/azure infra/aws; do
+            echo "::group::$stack"
+            terraform -chdir="$stack" init -backend=false
+            terraform -chdir="$stack" validate
+            echo "::endgroup::"
+          done
+
+      - name: tflint
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # avoids GitHub's rate limit when --init downloads the rule sets
+        run: |
+          mkdir -p "$RUNNER_TEMP/tflint-plugins"
+          for stack in infra/azure infra/aws; do
+            echo "::group::$stack"
+            tflint=(docker run --rm -v "$PWD/$stack":/data -w /data
+                    -v "$RUNNER_TEMP/tflint-plugins":/plugins -e TFLINT_PLUGIN_DIR=/plugins)
+            "${tflint[@]}" -e GITHUB_TOKEN "$TFLINT_IMAGE" --init
+            "${tflint[@]}" "$TFLINT_IMAGE" --format compact
+            echo "::endgroup::"
+          done
+
+      # Settings and the "no repo-wide skips" rule: .checkov.yaml.
+      - name: checkov
+        run: docker run --rm -v "$PWD":/tf:ro -w /tf "$CHECKOV_IMAGE" --config-file .checkov.yaml
+
+      - name: actionlint
+        run: docker run --rm -v "$PWD":/repo:ro -w /repo "$ACTIONLINT_IMAGE" -color
+
+  plan:
+    needs: [lambda, iac]
+    # A PR from a fork gets no OIDC token, so it cannot plan.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # OIDC: the token's subject is repo:<owner>/<repo>:pull_request
+      pull-requests: write # the plan comment
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      # Terraform signs in to Azure with OIDC itself (backend, provider, and the AWS
+      # stack's terraform_remote_state); the backend blocks don't say use_oidc.
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID_PLAN }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # Stack variables (a stack ignores the ones it does not declare).
+      TF_VAR_resource_group_name: ${{ vars.AZURE_APP_RESOURCE_GROUP }}
+      # Planned only, never pushed: a merge ships a new image, so this plan always
+      # shows that one change on ca-cloudshop-api.
+      TF_VAR_api_image: ghcr.io/haleshin/cloudshop-api:${{ github.event.pull_request.head.sha }}
+      TF_VAR_app_permissions_boundary_arn: ${{ vars.AWS_APP_BOUNDARY_ARN }}
+      # The same path string as the deploy and the laptop, so `filename` never diffs.
+      TF_VAR_lambda_jar_path: ../../functions/receipt/target/receipt.jar
+      TF_VAR_azure_tfstate_account: ${{ vars.AZURE_TFSTATE_ACCOUNT }}
+      TF_VAR_azure_tfstate_container: ${{ vars.AZURE_TFSTATE_CONTAINER }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: receipt-jar
+          path: functions/receipt/target
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      # -lock=false: a plan only reads, so it needs no lock, and a cancelled run
+      # can never leave a stale lock that would block the next deploy.
+      - name: Plan Azure
+        id: azure
+        continue-on-error: true # still post the comment; the last step fails the job
+        working-directory: infra/azure
+        env:
+          TFSTATE_ACCOUNT: ${{ vars.AZURE_TFSTATE_ACCOUNT }}
+          TFSTATE_CONTAINER: ${{ vars.AZURE_TFSTATE_CONTAINER }}
+        run: |
+          terraform init -no-color \
+            -backend-config="storage_account_name=$TFSTATE_ACCOUNT" \
+            -backend-config="container_name=$TFSTATE_CONTAINER"
+          terraform plan -no-color -lock=false 2>&1 | tee "$RUNNER_TEMP/plan-azure.txt"
+
+      - name: AWS login (plan role)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN_PLAN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Plan AWS
+        id: aws
+        continue-on-error: true
+        working-directory: infra/aws
+        env:
+          TFSTATE_BUCKET: ${{ vars.AWS_TFSTATE_BUCKET }}
+        run: |
+          terraform init -no-color -backend-config="bucket=$TFSTATE_BUCKET"
+          terraform plan -no-color -lock=false 2>&1 | tee "$RUNNER_TEMP/plan-aws.txt"
+
+      # One comment per PR, found again by the hidden marker on its first line.
+      - name: Post the plans as one PR comment
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          AZURE_OUTCOME: ${{ steps.azure.outcome }}
+          AWS_OUTCOME: ${{ steps.aws.outcome }}
+        run: |
+          marker='<!-- cloudshop-plan -->'
+          body="$RUNNER_TEMP/comment.md"
+
+          # summary <outcome> <file>: the plan's one-line result
+          summary() {
+            local line=""
+            [ -s "$2" ] && line=$(grep -m1 -E '^(Plan: |No changes\.|Error: )' "$2" || true)
+            echo "${line:-no plan output} ($1)"
+          }
+
+          # details <title> <file>: the plan text, without the refresh noise, capped
+          # so that both plans fit in one comment (GitHub's limit is 65,536 characters)
+          details() {
+            echo "<details><summary>$1</summary>"
+            echo
+            echo '```text'
+            if [ -s "$2" ]; then
+              grep -v -E '(Refreshing state\.\.\.|: Reading\.\.\.|: Read complete after)' "$2" | head -c 28000 || true
+            else
+              echo "No plan output: see the job log."
+            fi
+            echo '```'
+            echo "</details>"
+            echo
+          }
+
+          {
+            echo "$marker"
+            echo "### Terraform plans for ${HEAD_SHA:0:7}"
+            echo
+            echo "| Stack | Result |"
+            echo "|---|---|"
+            echo "| Azure | $(summary "$AZURE_OUTCOME" "$RUNNER_TEMP/plan-azure.txt") |"
+            echo "| AWS | $(summary "$AWS_OUTCOME" "$RUNNER_TEMP/plan-aws.txt") |"
+            echo
+            details "Azure plan (infra/azure)" "$RUNNER_TEMP/plan-azure.txt"
+            details "AWS plan (infra/aws)" "$RUNNER_TEMP/plan-aws.txt"
+            echo "<sub>Read-only plan by the plan identities, without a state lock. The image tag is this PR's head commit (planned only, never pushed).</sub>"
+          } > "$body"
+
+          comment_id=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- cloudshop-plan -->"))) | .id' \
+            | head -n1)
+
+          if [ -n "$comment_id" ]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$comment_id" -F "body=@$body" > /dev/null
+            echo "Updated comment $comment_id"
+          else
+            gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" -F "body=@$body" > /dev/null
+            echo "Posted a new comment"
+          fi
+
+      - name: Fail if a plan failed
+        if: ${{ !cancelled() }}
+        env:
+          AZURE_OUTCOME: ${{ steps.azure.outcome }}
+          AWS_OUTCOME: ${{ steps.aws.outcome }}
+        run: |
+          if [ "$AZURE_OUTCOME" != success ] || [ "$AWS_OUTCOME" != success ]; then
+            echo "::error::Azure plan: $AZURE_OUTCOME, AWS plan: $AWS_OUTCOME"
+            exit 1
+          fi

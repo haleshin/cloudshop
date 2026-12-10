@@ -72,6 +72,7 @@ resource "azurerm_role_definition" "terraform_plan" {
       "Microsoft.DocumentDB/databaseAccounts/listKeys/action",
       "Microsoft.DocumentDB/databaseAccounts/readonlykeys/action",
       "Microsoft.OperationalInsights/workspaces/sharedKeys/action",
+      "Microsoft.Web/staticSites/listAppSettings/action",
       "Microsoft.Web/staticSites/listSecrets/action",
     ]
     not_actions = []

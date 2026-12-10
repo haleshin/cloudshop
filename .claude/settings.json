@@ -1,0 +1,37 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(*.tfvars)",
+      "Read(*.tfstate)",
+      "Read(*.tfstate.*)",
+      "Read(*.tfplan)",
+      "Read(.env)",
+      "Read(.env.*)",
+      "Edit(/infra/bootstrap/**)",
+      "Bash(terraform apply*)",
+      "Bash(terraform * apply*)",
+      "Bash(terraform destroy*)",
+      "Bash(terraform * destroy*)",
+      "Bash(terraform import*)",
+      "Bash(terraform * import*)",
+      "Bash(terraform state*)",
+      "Bash(terraform * state*)",
+      "Bash(terraform plan*)",
+      "Bash(terraform * plan*)",
+      "Bash(az *)",
+      "Bash(aws *)",
+      "Bash(docker push*)",
+      "Bash(docker login*)",
+      "Bash(gh pr merge*)",
+      "Bash(gh secret*)",
+      "Bash(gh variable*)"
+    ],
+    "ask": [
+      "Bash(git commit*)",
+      "Bash(git push*)",
+      "Bash(gh pr create*)",
+      "Bash(gh api*)",
+      "Bash(gh workflow run*)"
+    ]
+  }
+}

@@ -4,8 +4,6 @@ name: oidc-smoke-test
 #   - a pull request that touches this file      -> tests the two "plan" identities
 #   - Actions tab -> oidc-smoke-test -> Run workflow -> tests the two "deploy" identities
 #     (waits for your approval on the prod environment)
-#
-# Uses major-version tags for now. Step 2 pins every action to a commit SHA (Week 12).
 
 on:
   pull_request:
@@ -25,7 +23,7 @@ jobs:
       id-token: write # lets the job request a short-lived OIDC token
     steps:
       - name: Azure login (plan identity)
-        uses: azure/login@v3
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID_PLAN }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
@@ -43,7 +41,7 @@ jobs:
           CONTAINER: ${{ vars.AZURE_TFSTATE_CONTAINER }}
 
       - name: AWS login (plan role)
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN_PLAN }}
           aws-region: ${{ vars.AWS_REGION }}
@@ -64,7 +62,7 @@ jobs:
       id-token: write
     steps:
       - name: Azure login (deploy identity)
-        uses: azure/login@v3
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID_DEPLOY }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
@@ -76,7 +74,7 @@ jobs:
           RG: ${{ vars.AZURE_APP_RESOURCE_GROUP }}
 
       - name: AWS login (deploy role)
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN_DEPLOY }}
           aws-region: ${{ vars.AWS_REGION }}

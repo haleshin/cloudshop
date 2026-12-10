@@ -1,0 +1,35 @@
+# checkov settings, used by CI (pr.yml, job iac) and on the laptop:
+#   docker run --rm -v "$PWD":/tf -w /tf bridgecrew/checkov:3.4.14 --config-file .checkov.yaml
+#
+# What is scanned: both app stacks AND the bootstrap (Terraform), the API's
+# Dockerfile, and the GitHub workflows.
+#
+# There are NO repo-wide skips here on purpose. A skip in this file would turn a
+# check off for every resource, including ones added in later steps. Instead,
+# every skip sits next to its resource as `#checkov:skip=<ID>:<reason>`:
+#   infra/aws/lambda.tf             8 (no VPC, DLQ, X-Ray, KMS, code signing,
+#                                      reserved concurrency; log group KMS and
+#                                      1-year retention): cost rules, no-op Lambda
+#   backend/Dockerfile              1 (CKV_DOCKER_2: Container Apps probes /health)
+#   infra/bootstrap/azure/main.tf   6 (state storage: LRS, public endpoint, no queues,
+#                                      no CMK, no private endpoint, no read logging)
+#   infra/bootstrap/aws/main.tf     4 (state bucket: no replica, events, access log, KMS)
+# Expected result: 0 failed, 19 skipped.
+
+# The whole repo, once (one directory gives one result block per framework).
+directory:
+  - .
+
+framework:
+  - terraform
+  - dockerfile
+  - github_actions
+
+# Not our code: npm packages, and the provider caches from `terraform init`
+# (laptop only; CI never has either when checkov runs).
+skip-path:
+  - node_modules
+  - \.terraform
+
+compact: true
+quiet: true
