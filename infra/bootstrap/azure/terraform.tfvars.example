@@ -1,0 +1,10 @@
+# Copy to terraform.tfvars (gitignored) and fill in.
+subscription_id = "00000000-0000-0000-0000-000000000000" # az account show --query id -o tsv
+owner           = "ozan"
+github_owner    = "your-github-username" # exactly as in https://github.com/<owner>/<repo>
+github_repo     = "cloudshop"
+
+# Optional
+# name               = "cloudshop"
+# location           = "westeurope"
+# github_environment = "prod"
