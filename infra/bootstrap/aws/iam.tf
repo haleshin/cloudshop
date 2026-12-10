@@ -231,9 +231,18 @@ data "aws_iam_policy_document" "gh_deploy_iam" {
     actions = [
       "iam:GetPolicy",
       "iam:GetPolicyVersion",
-      "iam:ListOpenIDConnectProviders",
       "iam:ListPolicyVersions",
     ]
+    resources = [
+      "arn:aws:iam::aws:policy/*",                             # AWS managed policies
+      "arn:aws:iam::${local.account_id}:policy/${var.name}-*", # our own, e.g. the boundary
+    ]
+  }
+
+  # ListOpenIDConnectProviders has no resource type: "*" is the only valid value.
+  statement {
+    sid       = "ListOidcProviders"
+    actions   = ["iam:ListOpenIDConnectProviders"]
     resources = ["*"]
   }
 
@@ -282,12 +291,23 @@ data "aws_iam_policy_document" "app_boundary" {
   }
 
   statement {
-    sid = "LogsMetricsTraces"
+    sid = "OwnLambdaLogs"
     actions = [
-      "cloudwatch:PutMetricData",
       "logs:CreateLogGroup",
       "logs:CreateLogStream",
       "logs:PutLogEvents",
+    ]
+    resources = [
+      "arn:aws:logs:${var.region}:${local.account_id}:log-group:/aws/lambda/${var.name}-*",
+      "arn:aws:logs:${var.region}:${local.account_id}:log-group:/aws/lambda/${var.name}-*:*",
+    ]
+  }
+
+  # These actions have no resource type: "*" is the only valid value.
+  statement {
+    sid = "MetricsTraces"
+    actions = [
+      "cloudwatch:PutMetricData",
       "xray:PutTelemetryRecords",
       "xray:PutTraceSegments",
     ]
