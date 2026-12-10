@@ -16,9 +16,9 @@ variable "name" {
 }
 
 variable "location" {
-  description = "Azure region. westeurope also offers Static Web Apps, which only runs in a few regions."
+  description = "Azure region. Germany West Central (Frankfurt) sits next to AWS eu-central-1; West Europe refuses new customers."
   type        = string
-  default     = "westeurope"
+  default     = "germanywestcentral"
 }
 
 variable "owner" {

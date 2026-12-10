@@ -6,5 +6,5 @@ github_repo     = "cloudshop"
 
 # Optional
 # name               = "cloudshop"
-# location           = "westeurope"
+# location           = "germanywestcentral"
 # github_environment = "prod"
