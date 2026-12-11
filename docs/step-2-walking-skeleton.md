@@ -278,10 +278,10 @@ Rules for every workflow:
 - [x] B6, bootstrap: the fixes and skips are already in your working tree. Run `terraform fmt -recursive infra/bootstrap`: the pasted blocks are mis-indented, and CI's `fmt -check` would fail. Then plan and apply `infra/bootstrap/aws` (expect 2 in-place updates: the deploy role's inline policy and the boundary policy) and `infra/bootstrap/azure` (expect 1 in-place update: the storage account). Stop if a plan shows anything else. If the Azure plan errors with "key based authentication is not permitted", `storage_use_azuread = true` is missing.
 - [x] After the Azure re-apply, check that the state is still reachable without keys: rerun one of the laptop plans above (it uses Entra ID).
 - [x] In Settings → Environments → `prod`: a required reviewer, and deployment branches limited to `main`.
-- [ ] Open the PR: all checks green, and one plan comment shows about 10 resources to add and nothing to destroy.
-- [ ] Merge. When the `build` job finishes, make the `cloudshop-api` package public (B4), then approve `prod`.
-- [ ] The deploy's smoke tests pass, and the SWA URL shows "API status: ok".
-- [ ] Add the required status checks to the `main` ruleset (B5).
+- [x] Open the PR: all checks green, and one plan comment shows about 10 resources to add and nothing to destroy.
+- [x] Merge. When the `build` job finishes, make the `cloudshop-api` package public (B4), then approve `prod`.
+- [x] The deploy's smoke tests pass, and the SWA URL shows "API status: ok".
+- [x] Add the required status checks to the `main` ruleset (B5).
 - [ ] Open a no-op PR (for example a docs change). The plan comment should show Azure "1 to change" (only the image tag on `ca-cloudshop-api`, see Decisions) and AWS "No changes". That proves the plan identities (including B1) and the reproducible jar.
 
 ## Later slices / later steps
