@@ -20,13 +20,23 @@ resource "azurerm_container_app_environment" "env" {
   location            = data.azurerm_resource_group.app.location
   logs_destination    = "azure-monitor"
   tags                = local.tags
+
+  # Azure creates every new environment with this built-in serverless profile
+  # (pay per use, scales to zero). Declared here so Terraform stops trying to
+  # remove it. No dedicated (paid) profiles.
+  workload_profile {
+    name                  = "Consumption"
+    workload_profile_type = "Consumption"
+  }
 }
 
+# No log_analytics_destination_type: Azure does not store it for this resource
+# type, so it never settles. The logs still go to the resource-specific tables
+# ContainerAppConsoleLogs / ContainerAppSystemLogs (not AzureDiagnostics).
 resource "azurerm_monitor_diagnostic_setting" "env" {
-  name                           = "diag-cae-cloudshop"
-  target_resource_id             = azurerm_container_app_environment.env.id
-  log_analytics_workspace_id     = azurerm_log_analytics_workspace.logs.id
-  log_analytics_destination_type = "Dedicated" # tables ContainerAppConsoleLogs / ContainerAppSystemLogs
+  name                       = "diag-cae-cloudshop"
+  target_resource_id         = azurerm_container_app_environment.env.id
+  log_analytics_workspace_id = azurerm_log_analytics_workspace.logs.id
 
   enabled_log {
     category = "ContainerAppConsoleLogs"
@@ -52,6 +62,7 @@ resource "azurerm_container_app" "api" {
   resource_group_name          = data.azurerm_resource_group.app.name
   container_app_environment_id = azurerm_container_app_environment.env.id
   revision_mode                = "Single"
+  workload_profile_name        = "Consumption" # the serverless profile above
   tags                         = local.tags
 
   identity {

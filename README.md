@@ -42,7 +42,7 @@ docs/                    runbooks and diagrams
 ## How to deploy
 
 1. [Step 1: Foundation](docs/step-1-foundation.md): budgets, state storage, GitHub OIDC identities.
-2. TODO: application stacks and pipeline.
+2. [Step 2: Walking skeleton](docs/step-2-walking-skeleton.md): application stacks (Azure, AWS) and the PR and deploy pipeline.
 
 ## Cost
 
@@ -56,6 +56,10 @@ TODO: estimate table and a screenshot of the actual cost on both accounts.
 | Bootstrap stacks, applied with Terraform from the laptop | They create the state storage and the identities the pipeline signs in with |
 | GitHub repository variables, `prod` environment, branch ruleset | Repository settings, not cloud resources |
 | GA4 property and web data stream | No supported Terraform provider |
+| Bootstrap fixes from Step 2: the plan role may list Static Web Apps app settings; checkov fixes (narrower IAM policies, no shared-key access and a 1-hour SAS policy on the state storage account) | The bootstrap is applied from the laptop, not by the pipeline |
+| `Microsoft.Insights` resource provider registered on the subscription | The pipeline identities have no rights to register providers (`resource_provider_registrations = "none"`) |
+| GHCR package `cloudshop-api` set to public | Package visibility is a GitHub setting; the first push creates it private, and Container Apps pulls without credentials |
+| Required status checks on `main` (`backend`, `lambda`, `frontend`, `iac`, `plan`) | Repository setting; the checks exist only once `pr.yml` has run |
 
 ## Demo video
 
