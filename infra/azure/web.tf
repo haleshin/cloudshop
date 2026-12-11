@@ -5,4 +5,10 @@ resource "azurerm_static_web_app" "web" {
   sku_tier            = "Free"
   sku_size            = "Free"
   tags                = local.tags
+
+  # The SWA deploy action (token-based) records the repo and branch on the site.
+  # Terraform never sets them, so without this every plan would try to clear them.
+  lifecycle {
+    ignore_changes = [repository_url, repository_branch]
+  }
 }
