@@ -192,9 +192,15 @@ terraform init -reconfigure \
   -backend-config="storage_account_name=$(terraform -chdir=../bootstrap/azure output -raw tfstate_storage_account)" \
   -backend-config="container_name=$(terraform -chdir=../bootstrap/azure output -raw tfstate_container)"
 
+# From Step 3 on: two more values (CI sets them from GitHub variables).
+export TF_VAR_aws_account_id=$(terraform -chdir=../bootstrap/aws output -raw account_id)
+export TF_VAR_deploy_principal_id=$(terraform -chdir=../bootstrap/azure output -raw gh_deploy_principal_id)
+
 # Any tag works: a plan never pulls the image.
 terraform plan -var "api_image=ghcr.io/haleshin/cloudshop-api:dev"
 ```
+
+From Step 3 on, the expected result is `Plan: 3 to add, 1 to change, 0 to destroy`. The 3 are the Entra app, its identifier URI and its service principal. The 1 is `ca-cloudshop-api`: the new env vars and the `dev` image tag. See `docs/step-3-federation.md`, Slice 1. The Step 2 result was:
 
 Expected: `Plan: 6 to add, 0 to change, 0 to destroy`. The six are the workspace, the environment, the diagnostic setting, the identity, the Container App and the Static Web App. `api_url` and `static_web_app_url` show as `(known after apply)`. Don't save the plan with `-out`. Afterwards, `terraform init -backend=false` puts the folder back the way CI uses it for `validate` (optional).
 
@@ -282,7 +288,7 @@ Rules for every workflow:
 - [x] Merge. When the `build` job finishes, make the `cloudshop-api` package public (B4), then approve `prod`.
 - [x] The deploy's smoke tests pass, and the SWA URL shows "API status: ok".
 - [x] Add the required status checks to the `main` ruleset (B5).
-- [ ] Open a no-op PR (for example a docs change). The plan comment should show Azure "1 to change" (only the image tag on `ca-cloudshop-api`, see Decisions) and AWS "No changes". That proves the plan identities (including B1) and the reproducible jar.
+- [x] Open a no-op PR (for example a docs change). The plan comment should show Azure "1 to change" (only the image tag on `ca-cloudshop-api`, see Decisions) and AWS "No changes". That proves the plan identities (including B1) and the reproducible jar. Done: PR #3, plan for 386218c showed exactly that.
 
 ## Later slices / later steps
 

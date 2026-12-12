@@ -7,6 +7,11 @@ terraform {
       source  = "hashicorp/azurerm"
       version = "~> 4.0"
     }
+    # Entra ID objects (Step 3: the app AWS trusts).
+    azuread = {
+      source  = "hashicorp/azuread"
+      version = "~> 3.0"
+    }
   }
 
   # storage_account_name and container_name come from -backend-config.
@@ -26,3 +31,7 @@ provider "azurerm" {
   # registered once by the bootstrap; the deploy identity cannot register them.
   resource_provider_registrations = "none"
 }
+
+# Signs in from the same ARM_* environment variables as azurerm: ARM_TENANT_ID
+# and ARM_CLIENT_ID with ARM_USE_OIDC=true in CI, the Azure CLI on the laptop.
+provider "azuread" {}

@@ -19,3 +19,23 @@ variable "static_web_app_location" {
   type        = string
   default     = "eastus2"
 }
+
+variable "deploy_principal_id" {
+  description = "Object ID of id-cloudshop-gh-deploy (GitHub variable AZURE_GH_DEPLOY_PRINCIPAL). It owns the Entra app and its service principal: with Application.ReadWrite.OwnedBy it can only manage what it owns."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", var.deploy_principal_id))
+    error_message = "deploy_principal_id must be a GUID (an object ID)."
+  }
+}
+
+variable "aws_account_id" {
+  description = "AWS account ID (GitHub variable AWS_ACCOUNT_ID). Builds the role ARN and bucket name that infra/aws creates."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]{12}$", var.aws_account_id))
+    error_message = "aws_account_id must be exactly 12 digits."
+  }
+}

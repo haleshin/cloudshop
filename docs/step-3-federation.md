@@ -143,19 +143,19 @@ No region env var: `app.aws.region` is `eu-central-1` in `application.yaml`.
 
 ## Slice 1: Azure stack (`infra/azure/`)
 
-- [ ] `versions.tf`: add `azuread ~> 3.0`, and an empty `provider "azuread" {}`. It signs in from the same `ARM_*` environment variables as azurerm: CI uses OIDC through `ARM_USE_OIDC`, the laptop the Azure CLI.
-- [ ] `aws-federation.tf` (new), opening with a comment: this app is only an audience, nothing signs in to it, and a token for it is useless anywhere but AWS STS.
+- [x] `versions.tf`: add `azuread ~> 3.0`, and an empty `provider "azuread" {}`. It signs in from the same `ARM_*` environment variables as azurerm: CI uses OIDC through `ARM_USE_OIDC`, the laptop the Azure CLI.
+- [x] `aws-federation.tf` (new), opening with a comment: this app is only an audience, nothing signs in to it, and a token for it is useless anywhere but AWS STS.
   - `azuread_application.aws_federation`: display name `cloudshop-aws-federation`, `sign_in_audience = "AzureADMyOrg"`, `owners = [var.deploy_principal_id]`, the five tags in `notes` (F5), `lifecycle { ignore_changes = [identifier_uris] }`.
   - The app sets `api { requested_access_token_version = 1 }` **explicitly**. The provider's default is also 1, but written out, nothing can switch it to v2 unnoticed. A v2 token's issuer is `https://login.microsoftonline.com/<tenant>/v2.0`, which doesn't match the OIDC provider, so STS would refuse every token.
   - `azuread_service_principal.aws_federation`: same owners and notes, `app_role_assignment_required = false`.
   - `azuread_application_identifier_uri.aws_federation`: `api://<client ID>`, `depends_on` the service principal (a first apply can fail without it).
-- [ ] `variables.tf`: `deploy_principal_id` (object ID of `id-cloudshop-gh-deploy`, a GUID) and `aws_account_id` (12 digits).
-- [ ] `main.tf`: locals `aws_api_role_arn` (`arn:aws:iam::<acct>:role/cloudshop-app-api`) and `aws_files_bucket` (`cloudshop-app-files-<acct>`), with a comment that `infra/aws` creates both under exactly these names; and the tags note for Entra.
-- [ ] `api.tf`: the 5 env vars on `ca-cloudshop-api` (`AZURE_CLIENT_ID`, `APP_AWS_ROLE_ARN`, `APP_AWS_BUCKET`, `APP_AWS_TOKEN_AUDIENCE`, `APP_PROBE_ENABLED = "true"` with the comment "Step 3 only; Step 4 removes the probe"); the identity comment says it is used for the federation to AWS.
-- [ ] `outputs.tf`: `aws_federation_audience`, `aws_api_role_arn`, `aws_files_bucket`; update the `api_identity_*` descriptions.
-- [ ] `.terraform.lock.hcl`: add azuread 3.10.0 (`terraform init -backend=false`).
-- [ ] `docs/step-2-walking-skeleton.md`, "Run a plan from your laptop": the two new `TF_VAR_` values (`TF_VAR_aws_account_id`, `TF_VAR_deploy_principal_id`).
-- [ ] tflint clean; checkov with no new failures; `fmt -check`, `validate`.
+- [x] `variables.tf`: `deploy_principal_id` (object ID of `id-cloudshop-gh-deploy`, a GUID) and `aws_account_id` (12 digits).
+- [x] `main.tf`: locals `aws_api_role_arn` (`arn:aws:iam::<acct>:role/cloudshop-app-api`) and `aws_files_bucket` (`cloudshop-app-files-<acct>`), with a comment that `infra/aws` creates both under exactly these names; and the tags note for Entra.
+- [x] `api.tf`: the 5 env vars on `ca-cloudshop-api` (`AZURE_CLIENT_ID`, `APP_AWS_ROLE_ARN`, `APP_AWS_BUCKET`, `APP_AWS_TOKEN_AUDIENCE`, `APP_PROBE_ENABLED = "true"` with the comment "Step 3 only; Step 4 removes the probe"); the identity comment says it is used for the federation to AWS.
+- [x] `outputs.tf`: `aws_federation_audience`, `aws_api_role_arn`, `aws_files_bucket`; update the `api_identity_*` descriptions.
+- [x] `.terraform.lock.hcl`: add azuread 3.10.0 (`terraform init -backend=false`).
+- [x] `docs/step-2-walking-skeleton.md`, "Run a plan from your laptop": the two new `TF_VAR_` values (`TF_VAR_aws_account_id`, `TF_VAR_deploy_principal_id`).
+- [x] tflint clean; checkov with no new failures; `fmt -check`, `validate`. Done: tflint 0.66.0 clean; checkov 0 failed, 19 skipped (unchanged); azuread locked at 3.10.0.
 - [ ] By hand: run the Azure laptop plan ("Run a plan from your laptop" in `docs/step-2-walking-skeleton.md`, with the two `TF_VAR_` exports). Expected: `Plan: 3 to add, 1 to change, 0 to destroy`. The 3 are the app, the identifier URI and the service principal. The 1 is `ca-cloudshop-api`: the new env vars and the `dev` image tag.
 
 ## Slice 2: AWS stack (`infra/aws/`)
