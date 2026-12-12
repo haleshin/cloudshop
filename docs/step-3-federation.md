@@ -26,21 +26,21 @@ Fixed before planning:
 
 Added during planning:
 - **The identifier URI is its own resource** (`azuread_application_identifier_uri`), with `ignore_changes = [identifier_uris]` on the app. The URI contains the app's client ID, which only exists after the app is created (F2).
-- **The probe has limits**: at most one call every 5 s (429 otherwise); probe objects live under `orders/probe/` and expire after 1 day; Terraform variable `api_probe_enabled` (default `true`) can turn the probe off (F4).
+- **The probe has limits**: at most one call every 5 s (429 otherwise); probe objects live under `orders/probe/` and expire after 1 day. `APP_PROBE_ENABLED` is hard-coded to `"true"` in Step 3, and Step 4 removes the probe (F4).
 - **Probe files end in `.probe`, not `.json`** (`orders/probe/<id>.probe`). They stay inside the role's `orders/*` right, and the trigger's `filter_suffix = ".json"` never matches them, so a probe never starts the Lambda. **The trigger must keep that suffix filter**: without it, Step 4 would build receipts for probes. The price: the pipeline no longer tests the S3 → Lambda trigger, so it is checked once by hand (After slice 4).
 - **The probe also proves least privilege**: after the write, it reads the same object back, and that read **must** be denied.
 - **The role ARN and bucket name cross between the stacks by naming convention**, not through state. A `check` block in the AWS stack warns if the two sides disagree.
 - **No Netty in the API**: the Azure SDK uses the JDK HttpClient and the AWS SDK its default Apache client. One HTTP stack less in the image, and a shorter cold start.
-- **The API's env vars start with `APP_AWS_`, never `AWS_`**: `AWS_ROLE_ARN` would switch on the SDK's own web-identity provider, which expects a token file.
+- **The API's env vars start with `APP_AWS_`, never `AWS_`**: `AWS_ROLE_ARN` would switch on the SDK's own web-identity provider, which expects a token file. The identity's client ID is the exception: it uses `AZURE_CLIENT_ID`, the Azure SDK's standard name, bound to `app.azure.client-id`. It is not an `AWS_` name, so it can't switch on the AWS SDK's web-identity provider, and it isn't AWS config: Step 4's Cosmos client uses the same identity.
 
 ## Findings
 
 | # | Finding | Effect | Handling |
 |---|---|---|---|
-| F1 | A v1 app-only token from a managed identity has `iss = https://sts.windows.net/<tenant>/`, `aud` = **the resource string that was requested**, and `sub` = `oid` = the identity's object ID (`principal_id`). | `aud` is `api://<client ID>` only if the API asks for scope `api://<client ID>/.default`. Asked with the bare GUID, `aud` is the GUID, and STS refuses the token. | The API takes the URI from `APP_AWS_AUDIENCE`, and a unit test checks the scope string. |
+| F1 | A v1 app-only token from a managed identity has `iss = https://sts.windows.net/<tenant>/`, `aud` = **the resource string that was requested**, and `sub` = `oid` = the identity's object ID (`principal_id`). | `aud` is `api://<client ID>` only if the API asks for scope `api://<client ID>/.default`. Asked with the bare GUID, `aud` is the GUID, and STS refuses the token. | The API takes the URI from `APP_AWS_TOKEN_AUDIENCE`, and a unit test checks the scope string. |
 | F2 | The identifier URI contains the app's own client ID. | `identifier_uris` on `azuread_application` would refer to itself. | A separate `azuread_application_identifier_uri` resource (the documented pattern in azuread 3.10). |
 | F3 | Before the first Step 3 deploy, the Azure state has no `aws_federation_audience` output. | The first PR plan and the laptop AWS plan can't know the real audience. | `terraform_remote_state` `defaults` uses the placeholder `api://00000000-0000-0000-0000-000000000000`, and the `check` block warns while it is in use. The deploy applies Azure first, so it always gets the real value. |
-| F4 | The probe sits on the public ingress and is on in prod. | Anyone could call it to write objects. | Rate limit, 1-day expiry, and `api_probe_enabled` (see Decisions). |
+| F4 | The probe sits on the public ingress and is on in prod. | Anyone could call it to write objects. | Rate limit and 1-day expiry (see Decisions). Step 4 removes the probe. |
 | F5 | Entra apps take no key/value tags: their `tags` are behaviour flags. | The five-tag rule can't be met literally there. | The five tags go into `notes` on the app and on the service principal. |
 | F6 | A new service principal can take a few minutes before managed-identity tokens for it work (AADSTS500011), and a new IAM role a few seconds. | The first probe may fail. | The smoke test retries 18 × 10 s. |
 
@@ -50,7 +50,7 @@ Each new resource, checked against `infra/bootstrap/azure/identities.tf` and `in
 
 | Resource | PR plan (read-only identities) | Deploy |
 |---|---|---|
-| `azuread_application`, `azuread_application_identifier_uri`, `azuread_service_principal` | Graph `Application.Read.All` on the plan identity reads apps, service principals and their owners. | Graph `Application.ReadWrite.OwnedBy` on the deploy identity creates apps and service principals and manages those it owns. azuread needs Terraform's principal to own **both** the app and the service principal, so both get `owners = [var.entra_app_owner_object_id]`. |
+| `azuread_application`, `azuread_application_identifier_uri`, `azuread_service_principal` | Graph `Application.Read.All` on the plan identity reads apps, service principals and their owners. | Graph `Application.ReadWrite.OwnedBy` on the deploy identity creates apps and service principals and manages those it owns. azuread needs Terraform's principal to own **both** the app and the service principal, so both get `owners = [var.deploy_principal_id]`. |
 | `ca-cloudshop-api` (new env vars) | `*/read` + `containerApps/listSecrets`, as before | Contributor |
 | `aws_iam_openid_connect_provider` | `ReadOnlyAccess` (`iam:Get*/List*`) | `ManageEntraOidcProvider` (resource `oidc-provider/sts.windows.net/*`, including the tag actions) + `ListOidcProviders`. No thumbprint is passed: IAM works it out itself and checks the certificate against its own trusted CAs. |
 | `aws_iam_role` `cloudshop-app-api` + inline policy | `ReadOnlyAccess` | `AppRolesOnlyWithBoundary` (`CreateRole`, `PutRolePolicy`, both only with the boundary) + `ManageAppRoles`. No `PassRole`: the role is assumed through web identity, never handed to a service. |
@@ -58,7 +58,7 @@ Each new resource, checked against `infra/bootstrap/azure/identities.tf` and `in
 | Bucket and its sub-resources, notification | `ReadOnlyAccess` (`s3:Get*/List*`) | PowerUserAccess (`s3:*`). The name `cloudshop-app-files-<acct>` (32 characters) follows the `cloudshop-app-*` naming rule. |
 | `aws_lambda_permission` | `lambda:GetPolicy` | PowerUserAccess (`lambda:*`) |
 | AWS stack reads the Azure state | Storage Blob Data Contributor (unchanged) | same |
-| GitHub variables | `AWS_ACCOUNT_ID`, `AWS_REGION` and `AZURE_GH_DEPLOY_PRINCIPAL` already exist | same |
+| GitHub variables | `AWS_ACCOUNT_ID` and `AZURE_GH_DEPLOY_PRINCIPAL` already exist | same |
 
 Residual risk: Graph's exact behaviour is proven only by the first PR plan (reads) and the first deploy (creates). If either fails with `Authorization_RequestDenied`, stop: that is a bootstrap change.
 
@@ -84,14 +84,14 @@ Cost: S3 storage and requests, cents at most. The OIDC provider, the IAM role an
 | Entra app | `cloudshop-aws-federation` | `AzureADMyOrg`, `requested_access_token_version = 1`, owner = the deploy identity, five tags in `notes`, `ignore_changes = [identifier_uris]` |
 | Identifier URI | `api://<client ID>` | `azuread_application_identifier_uri` |
 | Service principal | (same name) | same owner and notes. `app_role_assignment_required = false`: AWS checks `sub`, so no app role is needed |
-| Container App | `ca-cloudshop-api` | 6 new env vars (below) |
+| Container App | `ca-cloudshop-api` | 5 new env vars (below) |
 
 **AWS** (`eu-central-1`):
 
 | Resource | Name | Notes |
 |---|---|---|
 | IAM OIDC provider | `sts.windows.net/<tenant>/` | `client_id_list = [<identifier URI>]`, no thumbprint |
-| IAM role | `cloudshop-app-api` | boundary. Trust: Federated = the provider, `sts:AssumeRoleWithWebIdentity`, `StringEquals` on `sts.windows.net/<tenant>/:aud` (= the URI) and `…:sub` (= the object ID of `id-cloudshop-api`). The key prefix comes from the same local as the provider URL, so the trailing slash can't drift |
+| IAM role | `cloudshop-app-api` | boundary. Trust: Federated = the provider, `sts:AssumeRoleWithWebIdentity`, `StringEquals` on `sts.windows.net/<tenant>/:aud` (= the URI) and `…:sub` (= the object ID of `id-cloudshop-api`). The key prefix is the part of the provider's ARN after `oidc-provider/`, so it always matches the provider IAM actually created, trailing slash included |
 | Inline policy | `orders-write-receipts-read` | `s3:PutObject` on `<bucket>/orders/*`, `s3:GetObject` on `<bucket>/receipts/*` |
 | S3 bucket | `cloudshop-app-files-<acct>` | ownership BucketOwnerEnforced, all four public-access blocks, SSE AES256, TLS-only bucket policy |
 | Lifecycle | (on the bucket) | `expire-probes`: `orders/probe/`, 1 day. `abort-multipart`: all objects, 1 day |
@@ -99,39 +99,38 @@ Cost: S3 storage and requests, cents at most. The OIDC provider, the IAM role an
 | Bucket notification | (on the bucket) | `s3:ObjectCreated:*`, prefix `orders/`, suffix `.json` → `cloudshop-receipt`; `depends_on` the permission. The suffix is required: it is what keeps `orders/probe/*.probe` away from the Lambda |
 | Check | `azure_wiring` | warns if the audience is still the placeholder, or if Azure's role ARN or bucket name differs from the ones built here |
 
-**Container App env vars** (Spring: one `@ConfigurationProperties("app.aws")` record, plus the probe flag):
+**Container App env vars** (Spring: an `@ConfigurationProperties("app.azure")` record for the identity, one `@ConfigurationProperties("app.aws")` record, plus the probe flag):
 
 | Env | Property | Value |
 |---|---|---|
-| `APP_AWS_IDENTITY_CLIENT_ID` | `app.aws.identity-client-id` | client ID of `id-cloudshop-api` |
-| `APP_AWS_AUDIENCE` | `app.aws.audience` | `api://<federation app client ID>` |
+| `AZURE_CLIENT_ID` | `app.azure.client-id` (`application.yaml`: `${AZURE_CLIENT_ID:}`) | client ID of `id-cloudshop-api` |
+| `APP_AWS_TOKEN_AUDIENCE` | `app.aws.token-audience` | `api://<federation app client ID>` |
 | `APP_AWS_ROLE_ARN` | `app.aws.role-arn` | `arn:aws:iam::<acct>:role/cloudshop-app-api` |
-| `APP_AWS_REGION` | `app.aws.region` | `eu-central-1` |
 | `APP_AWS_BUCKET` | `app.aws.bucket` | `cloudshop-app-files-<acct>` |
-| `APP_PROBE_ENABLED` | `app.probe.enabled` | `"true"` (from `var.api_probe_enabled`) |
+| `APP_PROBE_ENABLED` | `app.probe.enabled` | `"true"`, hard-coded (Step 3 only; Step 4 removes the probe) |
+
+No region env var: `app.aws.region` is `eu-central-1` in `application.yaml`.
 
 **New Terraform variables** (Azure stack only; the AWS stack needs none):
 
 | Variable | Type / validation | From |
 |---|---|---|
 | `aws_account_id` | string, `^[0-9]{12}$` | GitHub `AWS_ACCOUNT_ID` |
-| `aws_region` | string, default `eu-central-1` | GitHub `AWS_REGION` |
-| `entra_app_owner_object_id` | string, a GUID | GitHub `AZURE_GH_DEPLOY_PRINCIPAL` |
-| `api_probe_enabled` | bool, default `true` | the default |
+| `deploy_principal_id` | string, a GUID (object ID of `id-cloudshop-gh-deploy`) | GitHub `AZURE_GH_DEPLOY_PRINCIPAL` |
 
-**New outputs.** Azure: `aws_federation_audience`, `aws_api_role_arn`, `aws_files_bucket`. AWS: `api_role_arn`, `files_bucket_name`, `entra_oidc_provider_arn`.
+**New outputs.** Azure: `aws_federation_audience`, `aws_api_role_arn`, `aws_files_bucket`. AWS: `api_role_arn`, `files_bucket`, `entra_oidc_provider_arn`.
 
 ## How values flow
 
 | Value | From → to |
 |---|---|
 | Tenant ID | Azure state `tenant_id` (already there) → AWS: the provider URL and the condition key prefix |
-| Identifier URI | Azure state `aws_federation_audience` (new) → AWS: `client_id_list` and the `aud` condition. Inside Azure: env `APP_AWS_AUDIENCE` |
+| Identifier URI | Azure state `aws_federation_audience` (new) → AWS: `client_id_list` and the `aud` condition. Inside Azure: env `APP_AWS_TOKEN_AUDIENCE` |
 | Identity object ID | Azure state `api_identity_principal_id` (already there) → AWS: the `sub` condition |
-| Identity client ID | inside Azure only → env `APP_AWS_IDENTITY_CLIENT_ID` |
+| Identity client ID | inside Azure only → env `AZURE_CLIENT_ID` → `app.azure.client-id` (Step 4's Cosmos client reuses it) |
 | Role ARN, bucket name | **Naming convention, not state.** Azure builds them from `var.aws_account_id`; AWS builds the same names from `aws_caller_identity`. The `check` block compares the two. No dependency cycle. |
-| Region | GitHub `AWS_REGION` → `TF_VAR_aws_region` → env `APP_AWS_REGION`. The AWS provider stays hard-coded to `eu-central-1`. |
-| App owner | GitHub `AZURE_GH_DEPLOY_PRINCIPAL` → `TF_VAR_entra_app_owner_object_id` |
+| Region | Fixed `eu-central-1`: hard-coded in the AWS provider, and `app.aws.region` in `application.yaml`. No Terraform variable, no env var. |
+| App owner | GitHub `AZURE_GH_DEPLOY_PRINCIPAL` → `TF_VAR_deploy_principal_id` |
 | AWS credentials for the API | Never stored. Managed-identity token (from the Container Apps identity endpoint) → STS `AssumeRoleWithWebIdentity` (an unsigned call) → a 1-hour session, renewed by the SDK |
 
 `terraform_remote_state` `defaults` grows to: `api_url = ""`, `tenant_id` and `api_identity_principal_id` (zero GUID), `aws_federation_audience` (the placeholder URI), `aws_api_role_arn = ""`, `aws_files_bucket = ""`.
@@ -144,46 +143,30 @@ Cost: S3 storage and requests, cents at most. The OIDC provider, the IAM role an
 
 ## Slice 1: Azure stack (`infra/azure/`)
 
-- [ ] `versions.tf`: add `azuread ~> 3.0`, and `provider "azuread" {}`. The tenant comes from `ARM_TENANT_ID`. Sign-in: CI uses OIDC through `ARM_USE_OIDC`, the laptop the Azure CLI.
-- [ ] `federation.tf` (new): `azuread_application.aws_federation`, `azuread_application_identifier_uri.aws_federation`, `azuread_service_principal.aws_federation`.
+- [ ] `versions.tf`: add `azuread ~> 3.0`, and an empty `provider "azuread" {}`. It signs in from the same `ARM_*` environment variables as azurerm: CI uses OIDC through `ARM_USE_OIDC`, the laptop the Azure CLI.
+- [ ] `aws-federation.tf` (new), opening with a comment: this app is only an audience, nothing signs in to it, and a token for it is useless anywhere but AWS STS.
+  - `azuread_application.aws_federation`: display name `cloudshop-aws-federation`, `sign_in_audience = "AzureADMyOrg"`, `owners = [var.deploy_principal_id]`, the five tags in `notes` (F5), `lifecycle { ignore_changes = [identifier_uris] }`.
   - The app sets `api { requested_access_token_version = 1 }` **explicitly**. The provider's default is also 1, but written out, nothing can switch it to v2 unnoticed. A v2 token's issuer is `https://login.microsoftonline.com/<tenant>/v2.0`, which doesn't match the OIDC provider, so STS would refuse every token.
-- [ ] `api.tf`: the 6 env vars on `ca-cloudshop-api`; the identity comment says it is used from Step 3.
-- [ ] `main.tf`: locals `aws_api_role_arn`, `aws_files_bucket`, and the tags note for Entra.
-- [ ] `variables.tf`: `aws_account_id`, `aws_region`, `entra_app_owner_object_id`, `api_probe_enabled`.
+  - `azuread_service_principal.aws_federation`: same owners and notes, `app_role_assignment_required = false`.
+  - `azuread_application_identifier_uri.aws_federation`: `api://<client ID>`, `depends_on` the service principal (a first apply can fail without it).
+- [ ] `variables.tf`: `deploy_principal_id` (object ID of `id-cloudshop-gh-deploy`, a GUID) and `aws_account_id` (12 digits).
+- [ ] `main.tf`: locals `aws_api_role_arn` (`arn:aws:iam::<acct>:role/cloudshop-app-api`) and `aws_files_bucket` (`cloudshop-app-files-<acct>`), with a comment that `infra/aws` creates both under exactly these names; and the tags note for Entra.
+- [ ] `api.tf`: the 5 env vars on `ca-cloudshop-api` (`AZURE_CLIENT_ID`, `APP_AWS_ROLE_ARN`, `APP_AWS_BUCKET`, `APP_AWS_TOKEN_AUDIENCE`, `APP_PROBE_ENABLED = "true"` with the comment "Step 3 only; Step 4 removes the probe"); the identity comment says it is used for the federation to AWS.
 - [ ] `outputs.tf`: `aws_federation_audience`, `aws_api_role_arn`, `aws_files_bucket`; update the `api_identity_*` descriptions.
 - [ ] `.terraform.lock.hcl`: add azuread 3.10.0 (`terraform init -backend=false`).
+- [ ] `docs/step-2-walking-skeleton.md`, "Run a plan from your laptop": the two new `TF_VAR_` values (`TF_VAR_aws_account_id`, `TF_VAR_deploy_principal_id`).
 - [ ] tflint clean; checkov with no new failures; `fmt -check`, `validate`.
-- [ ] By hand: run a plan from your laptop (below). It should show **3 to add, 1 to change**.
-- [ ] CLAUDE.md → Commands: point to the Step 3 laptop plan.
-
-### Run a plan from your laptop (Azure, Step 3)
-
-Same as in Step 2, with three more variables. It runs with **your** rights and only reads.
-
-```bash
-az account show || az login
-export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
-
-cd infra/azure
-terraform init -reconfigure \
-  -backend-config="storage_account_name=$(terraform -chdir=../bootstrap/azure output -raw tfstate_storage_account)" \
-  -backend-config="container_name=$(terraform -chdir=../bootstrap/azure output -raw tfstate_container)"
-
-terraform plan \
-  -var "api_image=ghcr.io/haleshin/cloudshop-api:dev" \
-  -var "aws_account_id=$(terraform -chdir=../bootstrap/aws output -raw account_id)" \
-  -var "entra_app_owner_object_id=$(terraform -chdir=../bootstrap/azure output -raw gh_deploy_principal_id)"
-```
-
-Expected: `Plan: 3 to add, 1 to change, 0 to destroy`. The 3 are the app, the identifier URI and the service principal. The 1 is `ca-cloudshop-api`: the new env vars and the `dev` image tag. Don't save the plan with `-out`.
+- [ ] By hand: run the Azure laptop plan ("Run a plan from your laptop" in `docs/step-2-walking-skeleton.md`, with the two `TF_VAR_` exports). Expected: `Plan: 3 to add, 1 to change, 0 to destroy`. The 3 are the app, the identifier URI and the service principal. The 1 is `ca-cloudshop-api`: the new env vars and the `dev` image tag.
 
 ## Slice 2: AWS stack (`infra/aws/`)
 
 - [ ] `federation.tf` (new): `aws_iam_openid_connect_provider.entra`, `aws_iam_role.api` (`cloudshop-app-api`, with the boundary), `aws_iam_role_policy.api_files`.
-- [ ] `files.tf` (new): the bucket, ownership controls, public access block, SSE, lifecycle, TLS-only policy, `aws_lambda_permission.receipt_from_s3`, `aws_s3_bucket_notification.files`. A comment on `filter_suffix = ".json"` says why it must stay (the probe files).
-- [ ] `main.tf`: `data "aws_caller_identity"`; locals for the bucket, the role name and ARN, and the Entra issuer host path; the larger `defaults`; `check "azure_wiring"`.
-- [ ] `outputs.tf`: `api_role_arn`, `files_bucket_name`, `entra_oidc_provider_arn`.
-- [ ] `lambda.tf`: comment only. The trigger lives in `files.tf`, and the Lambda role still needs no S3 rights.
+  - The provider sets no `thumbprint_list`: IAM works it out itself and checks the certificate against its own trusted CAs.
+  - The trust policy's condition key prefix (`sts.windows.net/<tenant>/`) is taken from the provider's ARN (the part after `oidc-provider/`), not rebuilt from a string.
+- [ ] `storage.tf` (new): the bucket, ownership controls, public access block, SSE, lifecycle, TLS-only policy, `aws_lambda_permission.receipt_from_s3`, `aws_s3_bucket_notification.files`. A comment on `filter_suffix = ".json"` says why it must stay (the probe files).
+- [ ] `main.tf`: `data "aws_caller_identity"`; locals for the bucket, the role name and ARN, and the Entra issuer URL; `check "azure_wiring"`. The remote-state `defaults` grow to: `api_url = ""`, `tenant_id` and `api_identity_principal_id` (zero GUID), `aws_federation_audience` (the placeholder URI), `aws_api_role_arn = ""`, `aws_files_bucket = ""`.
+- [ ] `outputs.tf`: `api_role_arn`, `files_bucket`, `entra_oidc_provider_arn`.
+- [ ] `lambda.tf`: comment only. The trigger lives in `storage.tf`, and the Lambda role still needs no S3 rights.
 - [ ] checkov: inline skips on the bucket, each with its reason. Expected: CKV_AWS_18 (access logging, cost), CKV_AWS_144 (replication, cost), CKV_AWS_145 (KMS, cost), CKV_AWS_21 (versioning: order and receipt keys are unique and written once). Record the real count, then update the `.checkov.yaml` comment and CLAUDE.md's "Expected: 0 failed, N skipped".
 - [ ] tflint clean; `fmt -check`, `validate`.
 - [ ] By hand: run the Step 2 AWS laptop plan ("Run a plan from your laptop (AWS)" in `docs/step-2-walking-skeleton.md`, unchanged). It should show **11 to add**, plus a `check` warning about the placeholder audience (the Azure stack isn't applied yet, F3).
@@ -191,16 +174,17 @@ Expected: `Plan: 3 to add, 1 to change, 0 to destroy`. The 3 are the app, the id
 ## Slice 3: Backend (`backend/`)
 
 - [ ] `pom.xml`: import both BOMs. Add `sts` and `s3` (exclude `netty-nio-client`), and `azure-identity` (exclude `azure-core-http-netty`) + `azure-core-http-jdk-httpclient`.
-- [ ] `.../aws/AwsProperties.java`: record `(identityClientId, audience, roleArn, region, bucket)`, prefix `app.aws`.
-- [ ] `.../aws/WebIdentityRequestSupplier.java`: `Supplier<AssumeRoleWithWebIdentityRequest>`. It gets a token for `audience + "/.default"` from a `TokenCredential` and builds the request (role ARN, session name `cloudshop-api`).
-- [ ] `.../aws/AwsConfig.java`: only when `app.aws.role-arn` is set. Beans: `ManagedIdentityCredential` (client ID), `StsClient` (region, anonymous credentials), `StsAssumeRoleWithWebIdentityCredentialsProvider` (`refreshRequest` = the supplier), `S3Client`. Without the property (laptop, tests) the app starts with no AWS beans.
+- [ ] `.../aws/AwsProperties.java`: record `(tokenAudience, roleArn, region, bucket)`, prefix `app.aws`.
+- [ ] `.../azure/AzureProperties.java`: record `(clientId)`, prefix `app.azure`. The API's managed identity, not AWS config: Step 4's Cosmos client uses it too.
+- [ ] `.../aws/WebIdentityRequestSupplier.java`: `Supplier<AssumeRoleWithWebIdentityRequest>`. It gets a token for `tokenAudience + "/.default"` from a `TokenCredential` and builds the request (role ARN, session name `cloudshop-api`).
+- [ ] `.../aws/AwsConfig.java`: only when `app.aws.role-arn` is set. Beans: `ManagedIdentityCredential` (client ID from `AzureProperties`), `StsClient` (region, anonymous credentials), `StsAssumeRoleWithWebIdentityCredentialsProvider` (`refreshRequest` = the supplier), `S3Client`. Without the property (laptop, tests) the app starts with no AWS beans.
 - [ ] `.../probe/AwsProbeController.java`: only when `app.probe.enabled=true`. `POST /internal/probe/aws`:
   1. `PutObject` `orders/probe/<UTC time>-<8 hex>.probe` (`{"probe":true,"createdAt":"…"}`, `application/json`). The `.probe` suffix keeps the trigger (and so the Lambda) out of it.
   2. `GetObject` on the same key **must be denied** (403): the role can write orders but can't read them.
   3. Answers: 200 `{"status":"ok","bucket":…,"key":…,"readBackDenied":true}`. A failed STS or S3 call: 502 `{"status":"error","step":…,"code":…}`, with the details in the log only. A read that succeeds: 500 `{"status":"error","step":"least-privilege"}`. A second call within 5 s: 429.
-- [ ] `application.yaml`: `app.probe.enabled: false`, `app.aws.region: eu-central-1`.
+- [ ] `application.yaml`: `app.probe.enabled: false`, `app.aws.region: eu-central-1`, `app.azure.client-id: ${AZURE_CLIENT_ID:}`.
 - [ ] Tests:
-  - `WebIdentityRequestSupplierTest`: a fake `TokenCredential` is asked for `api://…/.default`, and the request carries its token, the role ARN and the session name;
+  - `WebIdentityRequestSupplierTest`: with `app.aws.token-audience` (`APP_AWS_TOKEN_AUDIENCE`) = `api://…`, a fake `TokenCredential` is asked for `api://…/.default`, and the request carries its token, the role ARN and the session name;
   - `AwsProbeControllerTest` (`@WebMvcTest`, `@MockitoBean S3Client`): ok, 502, 500, 429;
   - `AwsProbeDisabledTest`: 404 without the flag;
   - `CloudshopApplicationTests`: the context starts without any `app.aws.*`.
@@ -209,8 +193,8 @@ Expected: `Plan: 3 to add, 1 to change, 0 to destroy`. The 3 are the app, the id
 
 ## Slice 4: Workflows (`.github/workflows/`)
 
-- [ ] `pr.yml` (job `plan`) and `deploy.yml` (job `deploy`) env: `TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}`, `TF_VAR_aws_region: ${{ vars.AWS_REGION }}`, `TF_VAR_entra_app_owner_object_id: ${{ vars.AZURE_GH_DEPLOY_PRINCIPAL }}`.
-- [ ] `deploy.yml`: also read the AWS output `files_bucket_name`. New step after the Lambda invoke, "Smoke test - API writes to S3 through federation":
+- [ ] `pr.yml` (job `plan`) and `deploy.yml` (job `deploy`) env: `TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}`, `TF_VAR_deploy_principal_id: ${{ vars.AZURE_GH_DEPLOY_PRINCIPAL }}`.
+- [ ] `deploy.yml`: also read the AWS output `files_bucket`. New step after the Lambda invoke, "Smoke test - API writes to S3 through federation":
   - `POST $API_URL/internal/probe/aws`, up to 18 tries 10 s apart; 429 and 5xx count as "try again";
   - passes on `status == "ok"`, `readBackDenied == true`, `bucket ==` that output, and a `key` starting with `orders/probe/` and ending in `.probe`;
   - prints each response (it holds no secrets).
@@ -233,5 +217,5 @@ Add here anything noticed during Step 3 that belongs to a later slice or step.
 - Step 4: the receipt Lambda needs `s3:GetObject` on `orders/*` and `s3:PutObject` on `receipts/*`.
 - Step 4: the S3 trigger must keep `filter_suffix = ".json"`. Probe files live under `orders/probe/` with a `.probe` suffix, and only the suffix keeps them away from the Lambda. Real orders must therefore be written as `orders/<id>.json`.
 - Step 4: without `s3:ListBucket`, `GetObject` on a missing receipt returns 403, not 404 (it matters if the API ever polls for a receipt).
-- Step 5: decide whether `api_probe_enabled` stays on in the final state.
+- Step 4: remove the probe (the endpoint, `APP_PROBE_ENABLED`, the smoke-test step).
 - Dependabot (from Step 2): also cover the two Maven BOMs.
