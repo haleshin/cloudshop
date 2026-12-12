@@ -4,10 +4,10 @@ CSE415 (Fundamentals of Cloud Computing) term project, solo, by Ozan. A delibera
 
 ## Where we are
 
-- Done: Step 0 (accounts, budgets) and Step 1 (bootstrap stacks in `infra/bootstrap/`, GitHub OIDC smoke test).
-- Now: **Step 2, walking skeleton**. Done when a merge to `main` deploys, through the pipeline only: a hello-world Angular page (Static Web Apps), a Spring Boot `GET /health` API (Container Apps), and a no-op Java 21 Lambda.
-- The working plan and checklist for this step: `docs/step-2-walking-skeleton.md`. Tick items there as slices finish.
-- Later steps (do NOT build yet): 3) the API gets AWS credentials through Entra federation and writes to S3; 4) products from DummyJSON, Entra sign-in, cart in Cosmos DB, checkout -> order JSON in S3 -> Lambda builds a PDF receipt -> callback to the API, GA4 events; 5) README, video, `terraform destroy`.
+- Done: Step 0 (accounts, budgets), Step 1 (bootstrap stacks in `infra/bootstrap/`, GitHub OIDC smoke test), Step 2 (walking skeleton: Angular page on Static Web Apps, Spring Boot `GET /health` on Container Apps, no-op Java 21 Lambda, all deployed by the pipeline; runbook `docs/step-2-walking-skeleton.md`).
+- Now: **Step 3, federation**. Done when a merge to `main` deploys, through the pipeline only: an Entra app `cloudshop-aws-federation`, an AWS OIDC provider for Entra and the role `cloudshop-app-api`, the bucket `cloudshop-app-files-<account ID>` whose `orders/*.json` uploads trigger the (still no-op) receipt Lambda, and an API that writes to that bucket with credentials from the federation (no stored keys), proven by the deploy's `POST /internal/probe/aws` smoke test. Four slices: 1 `infra/azure`, 2 `infra/aws`, 3 `backend`, 4 workflows.
+- The working plan and checklist for this step: `docs/step-3-federation.md`. Tick items there as slices finish.
+- Later steps (do NOT build yet): 4) products from DummyJSON, Entra sign-in, cart in Cosmos DB, checkout -> order JSON in S3 -> Lambda builds a PDF receipt -> callback to the API, GA4 events; 5) README, video, `terraform destroy`.
 
 ## Ground rules
 
@@ -51,6 +51,7 @@ docs/                    one runbook per step
 - AWS IAM roles must be named `cloudshop-app-*` and set `permissions_boundary` to the boundary ARN (GitHub variable `AWS_APP_BOUNDARY_ARN`). Buckets `cloudshop-app-*`, secrets `cloudshop-*`. Anything else is outside the boundary or the deploy role.
 - Tags on everything: `project = "cloudshop"`, `environment = "prod"`, `owner = "ozan"`, `course = "cse415"`, `managed-by = "terraform"`.
 - Cost: scale to zero (Container Apps min replicas 0), short log retention, no NAT/VPN gateways, no VNets/VPCs, no Lambda in a VPC.
+- The S3 trigger on `cloudshop-app-files-*` (prefix `orders/`) must keep `filter_suffix = ".json"`. The API's smoke-test probe writes `orders/probe/<id>.probe`, inside the role's `orders/*` right, and only the suffix keeps those files away from the receipt Lambda. Real orders are `orders/<id>.json`.
 
 ## Terraform wiring
 
