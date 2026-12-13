@@ -158,7 +158,7 @@ No region env var: `app.aws.region` is `eu-central-1` in `application.yaml`.
 - [x] `.terraform.lock.hcl`: add azuread 3.10.0 (`terraform init -backend=false`).
 - [x] `docs/step-2-walking-skeleton.md`, "Run a plan from your laptop": the two new `TF_VAR_` values (`TF_VAR_aws_account_id`, `TF_VAR_deploy_principal_id`).
 - [x] tflint clean; checkov with no new failures; `fmt -check`, `validate`. Done: tflint 0.66.0 clean; checkov 0 failed, 19 skipped (unchanged); azuread locked at 3.10.0.
-- [ ] By hand: run the Azure laptop plan ("Run a plan from your laptop" in `docs/step-2-walking-skeleton.md`, with the two `TF_VAR_` exports). Expected: `Plan: 3 to add, 1 to change, 0 to destroy`. The 3 are the app, the identifier URI and the service principal. The 1 is `ca-cloudshop-api`: the new env vars and the `dev` image tag.
+- [x] By hand: run the Azure laptop plan ("Run a plan from your laptop" in `docs/step-2-walking-skeleton.md`, with the two `TF_VAR_` exports). Expected: `Plan: 3 to add, 1 to change, 0 to destroy`. The 3 are the app, the identifier URI and the service principal. The 1 is `ca-cloudshop-api`: the new env vars and the `dev` image tag.
 
 ## Slice 2: AWS stack (`infra/aws/`)
 
@@ -214,12 +214,12 @@ Package `io.github.haleshin.cloudshop`.
 
 ## After slice 4 (by hand)
 
-- [ ] Open the PR. The plan comment should show Azure **3 to add, 1 to change** and AWS **11 to add**, with the placeholder warning (F3). Nothing to destroy.
-- [ ] Merge and approve `prod`. All smoke tests pass, including the probe (the first tries may fail, F6).
-- [ ] Look at the chain (good for the video):
+- [x] Open the PR. The plan comment should show Azure **3 to add, 1 to change** and AWS **11 to add**, with the placeholder warning (F3). Nothing to destroy. Done: PR #4, all 5 checks green; the plan comment shows exactly that, with the `azure_wiring` placeholder warning.
+- [x] Merge and approve `prod`. All smoke tests pass, including the probe (the first tries may fail, F6). Done: deploy run 49048414213 green; applies 3 added, 1 changed (Azure) and 11 added (AWS), 0 destroyed; the probe passed on try 1.
+- [x] Look at the chain (good for the video). Done: the object is there (ETag = the probe's, SSE AES256, expiry set by `expire-objects`); two `cloudshop-receipt` lines with `key=orders/federation-probe.json`, one per probe (01:06:32Z, 01:09:50Z); CloudTrail `AssumeRoleWithWebIdentity` at 01:06:28Z for `cloudshop-app-api`, session `cloudshop-api`, user = the `sub` in the trust policy.
   - the object `orders/federation-probe.json` in the bucket, **and** a `cloudshop-receipt` log line with `key=orders/federation-probe.json` (the probe also proves the S3 → Lambda trigger). The deploy log's federation step already prints that line, or a warning if it didn't show within 2 minutes;
   - a CloudTrail event `AssumeRoleWithWebIdentity` for `cloudshop-app-api`, session `cloudshop-api`.
-- [ ] Open a no-op PR. The plan comment should show Azure "1 to change" (the image tag only) and AWS "No changes", with no warning.
+- [x] Open a no-op PR. The plan comment should show Azure "1 to change" (the image tag only) and AWS "No changes", with no warning.
 
 ## Later slices / later steps
 
