@@ -28,6 +28,11 @@ public class ProductCatalog {
 
     static final String PATH = "/products?limit=12&select=title,price,thumbnail";
     static final Duration TTL = Duration.ofHours(1);
+    /**
+     * After a failed refresh, the stale copy is served this long before the next try. Without it,
+     * every call (and {@link #find} once per cart line) would wait on DummyJSON again, inside the lock.
+     */
+    static final Duration RETRY_AFTER = Duration.ofMinutes(1);
 
     private static final Logger log = LoggerFactory.getLogger(ProductCatalog.class);
 
@@ -62,8 +67,9 @@ public class ProductCatalog {
                 log.warn("Product catalog unavailable ({})", e.getClass().getSimpleName());
                 throw new CatalogUnavailableException(e);
             }
-            log.warn("Product catalog refresh failed ({}); serving the copy from {}",
-                    e.getClass().getSimpleName(), loadedAt);
+            log.warn("Product catalog refresh failed ({}); serving the copy from {}, next try in {}",
+                    e.getClass().getSimpleName(), loadedAt, RETRY_AFTER);
+            loadedAt = now.minus(TTL).plus(RETRY_AFTER); // looks expired again RETRY_AFTER from now
         }
         return products;
     }

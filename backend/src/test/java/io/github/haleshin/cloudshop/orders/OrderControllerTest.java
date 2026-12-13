@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -107,6 +108,23 @@ class OrderControllerTest extends CosmosEnabledTestBase {
                 .containsExactly(OrderStatus.RECEIPT_PENDING, OrderStatus.FAILED);
         assertThat(saved.getAllValues().get(1).id()).isEqualTo(saved.getAllValues().get(0).id());
         verify(carts, never()).save(any());
+    }
+
+    // Once orders/<id>.json is in S3 the receipt is on its way: an error answer here would make
+    // the user check out the same cart again, as a second order.
+    @Test
+    void anOrderIsPlacedEvenIfTheCartCannotBeEmptied() throws Exception {
+        doThrow(new IllegalStateException("Cosmos unavailable")).when(carts).save(any());
+
+        mvc.perform(post("/api/orders").with(user()))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("RECEIPT_PENDING"));
+
+        ArgumentCaptor<OrderDocument> saved = ArgumentCaptor.forClass(OrderDocument.class);
+        verify(orders).save(saved.capture());
+        assertThat(saved.getValue().status()).isEqualTo(OrderStatus.RECEIPT_PENDING);
+        verify(files, times(1)).putJson(eq("orders/" + saved.getValue().id() + ".json"), any());
+        verify(carts).save(any());
     }
 
     @Test

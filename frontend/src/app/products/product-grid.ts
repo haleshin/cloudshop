@@ -23,7 +23,7 @@ import { Product, ShopApi } from '../shop/shop-api';
             <img [src]="p.thumbnail" [alt]="p.title" width="150" height="150" loading="lazy" />
             <h3>{{ p.title }}</h3>
             <p class="price">{{ p.price | currency: 'USD' }}</p>
-            <button type="button" (click)="cart.add(p)" [disabled]="cart.busy()">
+            <button type="button" (click)="cart.add(p)" [disabled]="!cart.canEdit()">
               Add to cart
             </button>
           </li>

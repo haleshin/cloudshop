@@ -82,6 +82,21 @@ Changed in Slice 7 (Ozan's Slice 7 prompt against this doc; the doc won except w
   - `pr.yml` `iac` runs `terraform test`.
 - **A failed delete** at the end is only a `::warning::`: the 90-day lifecycle removes the object anyway. If the step fails before the Lambda has finished, the Lambda may still write the receipt after the trap ran; that one PDF then expires after 90 days.
 
+Fixed after review (Slice 7): `/code-review` on the branch found three bugs in earlier slices. Ozan chose to fix all three:
+- **Slice 6, the cart could be wiped.**
+  - The bug: every change PUTs the whole cart built from the page's copy, which starts empty. So "Add to cart" before `GET /api/cart` answered (a cold API), or after it failed, replaced the saved cart with one line.
+  - The fix: `CartStore.loaded` and `canEdit`. While the saved cart is unknown, the cart buttons are disabled and `save()` sends nothing. The sidebar says "Loading your cart…", or offers "Reload cart" after a failed GET.
+  - 3 new tests in `product-grid.spec.ts` (49 in all); 2 of them fail without the guard.
+- **Slice 3, the catalog could refetch on every call.**
+  - The bug: after the 1 h TTL, while DummyJSON was down, every `products()` and `find()` call fetched again inside the lock, up to 7 s each. A 5-line cart PUT could take over a minute.
+  - The fix: a failed refresh serves the stale copy for `RETRY_AFTER` = 1 min before the next try.
+  - New test `afterAFailedRefreshWaitsAMinuteBeforeTheNextTry`.
+- **Slice 4, a failed cart clear made checkout fail after the upload.**
+  - The bug: if emptying the cart failed after `orders/<id>.json` was already in S3, the answer was 500 with the cart still full, inviting a second order.
+  - The fix: the failure is only logged, and the answer is 201.
+  - New test `anOrderIsPlacedEvenIfTheCartCannotBeEmptied` (117 backend tests in all).
+  - **Not fixed, documented only**: if S3 stores the object but the SDK still sees a timeout, the order is marked `FAILED` with a 502, the Lambda still runs, and the callback turns the order `RECEIPT_READY` (which is then true). The user may check out again. Rare; true idempotency is not worth it for the course.
+
 ## Findings (checked 2026-12-13)
 
 | # | Finding | Handling |

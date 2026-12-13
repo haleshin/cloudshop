@@ -40,6 +40,7 @@ describe('CartSidebar', () => {
     });
     TestBed.inject(Analytics).init('G-TEST');
     TestBed.inject(CartStore).cart.set({ items: ORDER.items, total: ORDER.total });
+    TestBed.inject(CartStore).loaded.set(true); // as if GET /api/cart had answered
     httpMock = TestBed.inject(HttpTestingController);
     fixture = TestBed.createComponent(CartSidebar);
     page = fixture.nativeElement as HTMLElement;

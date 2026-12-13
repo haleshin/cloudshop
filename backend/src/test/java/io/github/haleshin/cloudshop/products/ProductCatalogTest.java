@@ -91,6 +91,27 @@ class ProductCatalogTest {
     }
 
     @Test
+    void afterAFailedRefreshWaitsAMinuteBeforeTheNextTry() {
+        server.expect(once(), requestTo(URL)).andRespond(withSuccess(PAGE, MediaType.APPLICATION_JSON));
+        server.expect(once(), requestTo(URL)).andRespond(withServerError());
+        server.expect(once(), requestTo(URL)).andRespond(withSuccess(OTHER_PAGE, MediaType.APPLICATION_JSON));
+
+        List<Product> first = catalog.products();
+        clock.advance(Duration.ofHours(2));
+        assertThat(catalog.products()).isEqualTo(first); // the failed refresh
+        // A cart PUT calls find() once per line: none of these may wait on DummyJSON again.
+        for (int i = 0; i < 10; i++) {
+            assertThat(catalog.find(1)).isPresent();
+        }
+        clock.advance(Duration.ofSeconds(59));
+        assertThat(catalog.products()).isEqualTo(first);
+
+        clock.advance(Duration.ofSeconds(1)); // one minute after the failure: one new try
+        assertThat(catalog.products()).isNotEqualTo(first);
+        server.verify();
+    }
+
+    @Test
     void failsOnlyWhenItNeverLoaded() {
         server.expect(once(), requestTo(URL)).andRespond(withServerError());
         server.expect(once(), requestTo(URL)).andRespond(withSuccess(PAGE, MediaType.APPLICATION_JSON));

@@ -24,7 +24,13 @@ import { CartStore } from './cart.store';
           </p>
           <button type="button" class="primary" (click)="auth.signIn()">Sign in</button>
         } @else {
-          @if (store.cart().items.length === 0) {
+          @if (!store.loaded()) {
+            @if (store.error()) {
+              <button type="button" (click)="store.load()">Reload cart</button>
+            } @else {
+              <p class="muted">Loading your cart…</p>
+            }
+          } @else if (store.cart().items.length === 0) {
             <p class="muted">Your cart is empty.</p>
           } @else {
             <ul class="lines">
@@ -36,7 +42,7 @@ import { CartStore } from './cart.store';
                       type="button"
                       [attr.aria-label]="'One less ' + line.title"
                       (click)="store.setQuantity(line.productId, line.quantity - 1)"
-                      [disabled]="store.busy()"
+                      [disabled]="!store.canEdit()"
                     >
                       −
                     </button>
@@ -45,7 +51,7 @@ import { CartStore } from './cart.store';
                       type="button"
                       [attr.aria-label]="'One more ' + line.title"
                       (click)="store.setQuantity(line.productId, line.quantity + 1)"
-                      [disabled]="store.busy()"
+                      [disabled]="!store.canEdit()"
                     >
                       +
                     </button>
@@ -53,7 +59,7 @@ import { CartStore } from './cart.store';
                       type="button"
                       class="link"
                       (click)="store.remove(line.productId)"
-                      [disabled]="store.busy()"
+                      [disabled]="!store.canEdit()"
                     >
                       Remove
                     </button>
@@ -69,7 +75,7 @@ import { CartStore } from './cart.store';
               type="button"
               class="primary"
               (click)="store.checkout()"
-              [disabled]="store.busy()"
+              [disabled]="!store.canEdit()"
             >
               Checkout
             </button>

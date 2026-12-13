@@ -63,6 +63,8 @@ public class OrderService {
     /**
      * Saves the order, then writes its file to S3. If the upload fails, the order is kept as FAILED
      * (so it shows up as such), the cart is left alone so the user can try again, and the answer is 502.
+     * Once the upload worked, the order is placed: a failure to empty the cart is only logged, because an
+     * error answer would make the user check out the same cart twice.
      */
     public OrderViews.Order checkout(CurrentUser user) {
         PricedCart cart = carts.get(user.id());
@@ -86,7 +88,12 @@ public class OrderService {
                     "the order could not be handed to the receipt service; the cart was kept");
         }
 
-        carts.clear(user.id());
+        try {
+            carts.clear(user.id());
+        } catch (RuntimeException e) {
+            log.warn("Order placed but the cart was not emptied: order={} cause={}",
+                    order.id(), e.getClass().getSimpleName());
+        }
         log.info("Order placed: order={}", order.id());
         return OrderViews.Order.of(order);
     }

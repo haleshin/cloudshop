@@ -1,4 +1,4 @@
-import { Injectable, inject, signal } from '@angular/core';
+import { Injectable, computed, inject, signal } from '@angular/core';
 import { Analytics } from '../analytics/analytics.service';
 import { AuthService } from '../auth/auth.service';
 import { OrdersStore } from '../orders/orders.store';
@@ -23,10 +23,23 @@ export class CartStore {
   readonly error = signal('');
   /** "Add to cart" was clicked while signed out. */
   readonly signInNeeded = signal(false);
+  /**
+   * GET /api/cart has answered. Every change PUTs the whole cart built from `cart()`, so
+   * until the saved cart is known (a cold API, or a failed GET) a change would replace
+   * it with only the new line. Nothing is sent until then.
+   */
+  readonly loaded = signal(false);
+  /** The cart buttons work: no request running and, once signed in, the saved cart is known. */
+  readonly canEdit = computed(() => !this.busy() && (this.loaded() || !this.auth.signedIn()));
 
   load(): void {
+    this.loaded.set(false);
     this.api.cart().subscribe({
-      next: (cart) => this.cart.set(cart),
+      next: (cart) => {
+        this.cart.set(cart);
+        this.loaded.set(true);
+        this.error.set('');
+      },
       error: (err) => this.error.set(errorMessage(err)),
     });
   }
@@ -96,6 +109,10 @@ export class CartStore {
   }
 
   private save(items: CartItemRequest[], onSaved?: (cart: Cart) => void): void {
+    if (!this.loaded()) {
+      this.error.set('Your cart is still loading. Try again in a moment.');
+      return;
+    }
     this.busy.set(true);
     this.error.set('');
     this.api.putCart(items).subscribe({
