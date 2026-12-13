@@ -26,8 +26,9 @@ Fixed before planning:
 
 Added during planning:
 - **The identifier URI is its own resource** (`azuread_application_identifier_uri`), with `ignore_changes = [identifier_uris]` on the app. The URI contains the app's client ID, which only exists after the app is created (F2).
-- **The probe has limits**: at most one call every 5 s (429 otherwise); probe objects live under `orders/probe/` and expire after 1 day. `APP_PROBE_ENABLED` is hard-coded to `"true"` in Step 3, and Step 4 removes the probe (F4).
-- **Probe files end in `.probe`, not `.json`** (`orders/probe/<id>.probe`). They stay inside the role's `orders/*` right, and the trigger's `filter_suffix = ".json"` never matches them, so a probe never starts the Lambda. **The trigger must keep that suffix filter**: without it, Step 4 would build receipts for probes. The price: the pipeline no longer tests the S3 → Lambda trigger, so it is checked once by hand (After slice 4).
+- **The probe has limits**: at most one call every 5 s (429 otherwise), and it always writes the same key, `orders/federation-probe.json`, overwriting it, so probe objects can't pile up. `APP_PROBE_ENABLED` is hard-coded to `"true"` in Step 3, and Step 4 removes the probe (F4).
+- **The probe key matches the trigger** (`orders/` + `.json`), so every probe invokes the receipt Lambda. That is accepted: in Step 3 the Lambda is a no-op, and it means each deploy also exercises the S3 → Lambda trigger. **Step 4's Lambda must skip `orders/federation-probe.json`** until the probe is removed, or it would build a receipt for it. The trigger keeps `filter_suffix = ".json"`: only order files start the Lambda, never receipts.
+- **Bucket lifecycle**: every object expires after 90 days, and incomplete multipart uploads are aborted after 1 day. No versioning (order and receipt keys are unique and written once). `force_destroy = true`, so Step 5's `terraform destroy` removes the bucket with its objects.
 - **The probe also proves least privilege**: after the write, it reads the same object back, and that read **must** be denied.
 - **The role ARN and bucket name cross between the stacks by naming convention**, not through state. A `check` block in the AWS stack warns if the two sides disagree.
 - **No Netty in the API**: the Azure SDK uses the JDK HttpClient and the AWS SDK its default Apache client. One HTTP stack less in the image, and a shorter cold start.
@@ -40,7 +41,7 @@ Added during planning:
 | F1 | A v1 app-only token from a managed identity has `iss = https://sts.windows.net/<tenant>/`, `aud` = **the resource string that was requested**, and `sub` = `oid` = the identity's object ID (`principal_id`). | `aud` is `api://<client ID>` only if the API asks for scope `api://<client ID>/.default`. Asked with the bare GUID, `aud` is the GUID, and STS refuses the token. | The API takes the URI from `APP_AWS_TOKEN_AUDIENCE`, and a unit test checks the scope string. |
 | F2 | The identifier URI contains the app's own client ID. | `identifier_uris` on `azuread_application` would refer to itself. | A separate `azuread_application_identifier_uri` resource (the documented pattern in azuread 3.10). |
 | F3 | Before the first Step 3 deploy, the Azure state has no `aws_federation_audience` output. | The first PR plan and the laptop AWS plan can't know the real audience. | `terraform_remote_state` `defaults` uses the placeholder `api://00000000-0000-0000-0000-000000000000`, and the `check` block warns while it is in use. The deploy applies Azure first, so it always gets the real value. |
-| F4 | The probe sits on the public ingress and is on in prod. | Anyone could call it to write objects. | Rate limit and 1-day expiry (see Decisions). Step 4 removes the probe. |
+| F4 | The probe sits on the public ingress and is on in prod. | Anyone could call it to write objects. | Rate limit, a single overwritten key (see Decisions). Step 4 removes the probe. |
 | F5 | Entra apps take no key/value tags: their `tags` are behaviour flags. | The five-tag rule can't be met literally there. | The five tags go into `notes` on the app and on the service principal. |
 | F6 | A new service principal can take a few minutes before managed-identity tokens for it work (AADSTS500011), and a new IAM role a few seconds. | The first probe may fail. | The smoke test retries 18 × 10 s. |
 
@@ -69,7 +70,7 @@ Residual risk: Graph's exact behaviour is proven only by the first PR plan (read
 | azuread | `~> 3.0`, locked at 3.10.0 (newest 3.x, the same as the bootstrap lock) |
 | azurerm / aws | unchanged: 4.81.0 / 6.75.0 (still the newest) |
 | AWS SDK for Java 2.x | BOM `software.amazon.awssdk:bom` 2.60.4: `sts`, `s3` (exclude `netty-nio-client`; the default `apache5-client` stays) |
-| Azure SDK for Java | BOM `com.azure:azure-sdk-bom` 1.3.10: `azure-identity` 1.19.0 (azure-core 1.61.0, msal4j 1.26.0), with `azure-core-http-netty` excluded and `azure-core-http-jdk-httpclient` 1.3.0 added |
+| Azure SDK for Java | BOM `com.azure:azure-sdk-bom` 1.3.10: `azure-identity` 1.19.0 (azure-core 1.61.0, msal4j 1.26.0), with `azure-core-http-netty` excluded and `azure-core-http-jdk-httpclient` 1.3.0 added. |
 
 Netty would have matched anyway (Azure wants 4.2.19, Spring Boot 4.2.0 manages 4.2.20). It is left out for the image size and the cold start, not because of a conflict.
 
@@ -94,9 +95,9 @@ Cost: S3 storage and requests, cents at most. The OIDC provider, the IAM role an
 | IAM role | `cloudshop-app-api` | boundary. Trust: Federated = the provider, `sts:AssumeRoleWithWebIdentity`, `StringEquals` on `sts.windows.net/<tenant>/:aud` (= the URI) and `…:sub` (= the object ID of `id-cloudshop-api`). The key prefix is the part of the provider's ARN after `oidc-provider/`, so it always matches the provider IAM actually created, trailing slash included |
 | Inline policy | `orders-write-receipts-read` | `s3:PutObject` on `<bucket>/orders/*`, `s3:GetObject` on `<bucket>/receipts/*` |
 | S3 bucket | `cloudshop-app-files-<acct>` | ownership BucketOwnerEnforced, all four public-access blocks, SSE AES256, TLS-only bucket policy |
-| Lifecycle | (on the bucket) | `expire-probes`: `orders/probe/`, 1 day. `abort-multipart`: all objects, 1 day |
+| Lifecycle | (on the bucket) | `expire-objects`: all objects, 90 days. `abort-incomplete-uploads`: 1 day |
 | Lambda permission | `receipt_from_s3` | principal `s3.amazonaws.com`, `source_arn` = the bucket, `source_account` |
-| Bucket notification | (on the bucket) | `s3:ObjectCreated:*`, prefix `orders/`, suffix `.json` → `cloudshop-receipt`; `depends_on` the permission. The suffix is required: it is what keeps `orders/probe/*.probe` away from the Lambda |
+| Bucket notification | (on the bucket) | `s3:ObjectCreated:*`, prefix `orders/`, suffix `.json` → `cloudshop-receipt`; `depends_on` the permission. The suffix limits the trigger to order files. The probe's key `orders/federation-probe.json` matches too, so each probe invokes the Lambda |
 | Check | `azure_wiring` | warns if the audience is still the placeholder, or if Azure's role ARN or bucket name differs from the ones built here |
 
 **Container App env vars** (Spring: an `@ConfigurationProperties("app.azure")` record for the identity, one `@ConfigurationProperties("app.aws")` record, plus the probe flag):
@@ -139,7 +140,7 @@ No region env var: `app.aws.region` is `eu-central-1` in `application.yaml`.
 
 ## Before you start (by hand)
 
-- [ ] Nothing in the bootstrap. Optional: check that `AWS_ACCOUNT_ID` and `AZURE_GH_DEPLOY_PRINCIPAL` are set in Settings → Secrets and variables → Actions → Variables.
+- [x] Nothing in the bootstrap. Optional: check that `AWS_ACCOUNT_ID` and `AZURE_GH_DEPLOY_PRINCIPAL` are set in Settings → Secrets and variables → Actions → Variables.
 
 ## Slice 1: Azure stack (`infra/azure/`)
 
@@ -160,16 +161,16 @@ No region env var: `app.aws.region` is `eu-central-1` in `application.yaml`.
 
 ## Slice 2: AWS stack (`infra/aws/`)
 
-- [ ] `federation.tf` (new): `aws_iam_openid_connect_provider.entra`, `aws_iam_role.api` (`cloudshop-app-api`, with the boundary), `aws_iam_role_policy.api_files`.
+- [x] `federation.tf` (new): `aws_iam_openid_connect_provider.entra`, `aws_iam_role.api` (`cloudshop-app-api`, with the boundary), `aws_iam_role_policy.api_files`.
   - The provider sets no `thumbprint_list`: IAM works it out itself and checks the certificate against its own trusted CAs.
   - The trust policy's condition key prefix (`sts.windows.net/<tenant>/`) is taken from the provider's ARN (the part after `oidc-provider/`), not rebuilt from a string.
-- [ ] `storage.tf` (new): the bucket, ownership controls, public access block, SSE, lifecycle, TLS-only policy, `aws_lambda_permission.receipt_from_s3`, `aws_s3_bucket_notification.files`. A comment on `filter_suffix = ".json"` says why it must stay (the probe files).
-- [ ] `main.tf`: `data "aws_caller_identity"`; locals for the bucket, the role name and ARN, and the Entra issuer URL; `check "azure_wiring"`. The remote-state `defaults` grow to: `api_url = ""`, `tenant_id` and `api_identity_principal_id` (zero GUID), `aws_federation_audience` (the placeholder URI), `aws_api_role_arn = ""`, `aws_files_bucket = ""`.
-- [ ] `outputs.tf`: `api_role_arn`, `files_bucket`, `entra_oidc_provider_arn`.
-- [ ] `lambda.tf`: comment only. The trigger lives in `storage.tf`, and the Lambda role still needs no S3 rights.
-- [ ] checkov: inline skips on the bucket, each with its reason. Expected: CKV_AWS_18 (access logging, cost), CKV_AWS_144 (replication, cost), CKV_AWS_145 (KMS, cost), CKV_AWS_21 (versioning: order and receipt keys are unique and written once). Record the real count, then update the `.checkov.yaml` comment and CLAUDE.md's "Expected: 0 failed, N skipped".
-- [ ] tflint clean; `fmt -check`, `validate`.
-- [ ] By hand: run the Step 2 AWS laptop plan ("Run a plan from your laptop (AWS)" in `docs/step-2-walking-skeleton.md`, unchanged). It should show **11 to add**, plus a `check` warning about the placeholder audience (the Azure stack isn't applied yet, F3).
+- [x] `storage.tf` (new): the bucket, ownership controls, public access block, SSE, lifecycle, TLS-only policy, `aws_lambda_permission.receipt_from_s3`, `aws_s3_bucket_notification.files`. A comment on `filter_suffix = ".json"` says why it stays, and that the probe's `.json` key also triggers. Lifecycle: `expire-objects` (90 days) and `abort-incomplete-uploads` (1 day); `force_destroy = true`.
+- [x] `main.tf`: `data "aws_caller_identity"`; locals for the bucket, the role name and ARN, and the Entra issuer URL; `check "azure_wiring"`. The remote-state `defaults` grow to: `api_url = ""`, `tenant_id` and `api_identity_principal_id` (zero GUID), `aws_federation_audience` (the placeholder URI), `aws_api_role_arn = ""`, `aws_files_bucket = ""`.
+- [x] `outputs.tf`: `api_role_arn`, `files_bucket`, `entra_oidc_provider_arn`.
+- [x] `lambda.tf`: comment only. The trigger lives in `storage.tf`, and the Lambda role still needs no S3 rights.
+- [x] checkov: inline skips on the bucket, each with its reason. Expected: CKV_AWS_18 (access logging, cost), CKV_AWS_144 (replication, cost), CKV_AWS_145 (KMS, cost), CKV_AWS_21 (versioning: order and receipt keys are unique and written once). Done: those 4, inline on `aws_s3_bucket.files`; repo-wide checkov 0 failed, 23 skipped (was 19). `.checkov.yaml` comment and CLAUDE.md updated.
+- [x] tflint clean; `fmt -check`, `validate`. Done: tflint 0.66.0 (aws rule set 0.50.0) clean.
+- [x] By hand: run the Step 2 AWS laptop plan ("Run a plan from your laptop (AWS)" in `docs/step-2-walking-skeleton.md`, unchanged). It should show **11 to add**, plus a `check` warning about the placeholder audience (the Azure stack isn't applied yet, F3).
 
 ## Slice 3: Backend (`backend/`)
 
@@ -179,7 +180,7 @@ No region env var: `app.aws.region` is `eu-central-1` in `application.yaml`.
 - [ ] `.../aws/WebIdentityRequestSupplier.java`: `Supplier<AssumeRoleWithWebIdentityRequest>`. It gets a token for `tokenAudience + "/.default"` from a `TokenCredential` and builds the request (role ARN, session name `cloudshop-api`).
 - [ ] `.../aws/AwsConfig.java`: only when `app.aws.role-arn` is set. Beans: `ManagedIdentityCredential` (client ID from `AzureProperties`), `StsClient` (region, anonymous credentials), `StsAssumeRoleWithWebIdentityCredentialsProvider` (`refreshRequest` = the supplier), `S3Client`. Without the property (laptop, tests) the app starts with no AWS beans.
 - [ ] `.../probe/AwsProbeController.java`: only when `app.probe.enabled=true`. `POST /internal/probe/aws`:
-  1. `PutObject` `orders/probe/<UTC time>-<8 hex>.probe` (`{"probe":true,"createdAt":"…"}`, `application/json`). The `.probe` suffix keeps the trigger (and so the Lambda) out of it.
+  1. `PutObject` `orders/federation-probe.json` (`{"probe":true,"createdAt":"…"}`, `application/json`), overwriting the previous probe. The key matches the trigger, so the (no-op) Lambda runs for it.
   2. `GetObject` on the same key **must be denied** (403): the role can write orders but can't read them.
   3. Answers: 200 `{"status":"ok","bucket":…,"key":…,"readBackDenied":true}`. A failed STS or S3 call: 502 `{"status":"error","step":…,"code":…}`, with the details in the log only. A read that succeeds: 500 `{"status":"error","step":"least-privilege"}`. A second call within 5 s: 429.
 - [ ] `application.yaml`: `app.probe.enabled: false`, `app.aws.region: eu-central-1`, `app.azure.client-id: ${AZURE_CLIENT_ID:}`.
@@ -196,7 +197,7 @@ No region env var: `app.aws.region` is `eu-central-1` in `application.yaml`.
 - [ ] `pr.yml` (job `plan`) and `deploy.yml` (job `deploy`) env: `TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}`, `TF_VAR_deploy_principal_id: ${{ vars.AZURE_GH_DEPLOY_PRINCIPAL }}`.
 - [ ] `deploy.yml`: also read the AWS output `files_bucket`. New step after the Lambda invoke, "Smoke test - API writes to S3 through federation":
   - `POST $API_URL/internal/probe/aws`, up to 18 tries 10 s apart; 429 and 5xx count as "try again";
-  - passes on `status == "ok"`, `readBackDenied == true`, `bucket ==` that output, and a `key` starting with `orders/probe/` and ending in `.probe`;
+  - passes on `status == "ok"`, `readBackDenied == true`, `bucket ==` that output, and `key == "orders/federation-probe.json"`;
   - prints each response (it holds no secrets).
 - [ ] actionlint clean; checkov 0 failed.
 
@@ -205,9 +206,8 @@ No region env var: `app.aws.region` is `eu-central-1` in `application.yaml`.
 - [ ] Open the PR. The plan comment should show Azure **3 to add, 1 to change** and AWS **11 to add**, with the placeholder warning (F3). Nothing to destroy.
 - [ ] Merge and approve `prod`. All smoke tests pass, including the probe (the first tries may fail, F6).
 - [ ] Look at the chain (good for the video):
-  - an `orders/probe/….probe` object in the bucket, and **no** `cloudshop-receipt` invocation for it;
+  - the object `orders/federation-probe.json` in the bucket, **and** a `cloudshop-receipt` log line with `key=orders/federation-probe.json` (the probe also proves the S3 → Lambda trigger);
   - a CloudTrail event `AssumeRoleWithWebIdentity` for `cloudshop-app-api`, session `cloudshop-api`.
-- [ ] Check the trigger once, since the pipeline doesn't. Upload a small `orders/manual-test.json` to the bucket by hand (console or CLI, with your admin login). The `cloudshop-receipt` log should show `key=orders/manual-test.json`. Then delete the object, so Step 4 never sees it.
 - [ ] Open a no-op PR. The plan comment should show Azure "1 to change" (the image tag only) and AWS "No changes", with no warning.
 
 ## Later slices / later steps
@@ -215,7 +215,8 @@ No region env var: `app.aws.region` is `eu-central-1` in `application.yaml`.
 Add here anything noticed during Step 3 that belongs to a later slice or step.
 
 - Step 4: the receipt Lambda needs `s3:GetObject` on `orders/*` and `s3:PutObject` on `receipts/*`.
-- Step 4: the S3 trigger must keep `filter_suffix = ".json"`. Probe files live under `orders/probe/` with a `.probe` suffix, and only the suffix keeps them away from the Lambda. Real orders must therefore be written as `orders/<id>.json`.
+- Step 4: the S3 trigger must keep `filter_suffix = ".json"`; real orders are written as `orders/<id>.json`. While the probe exists, the Lambda must skip `orders/federation-probe.json`. When the probe is removed, delete that object (or let it expire after 90 days).
+- Step 4: every object expires after 90 days, receipts included. An old order's receipt is then gone (the API gets 403, see the `s3:ListBucket` note).
 - Step 4: without `s3:ListBucket`, `GetObject` on a missing receipt returns 403, not 404 (it matters if the API ever polls for a receipt).
 - Step 4: remove the probe (the endpoint, `APP_PROBE_ENABLED`, the smoke-test step).
 - Dependabot (from Step 2): also cover the two Maven BOMs.

@@ -51,7 +51,7 @@ docs/                    one runbook per step
 - AWS IAM roles must be named `cloudshop-app-*` and set `permissions_boundary` to the boundary ARN (GitHub variable `AWS_APP_BOUNDARY_ARN`). Buckets `cloudshop-app-*`, secrets `cloudshop-*`. Anything else is outside the boundary or the deploy role.
 - Tags on everything: `project = "cloudshop"`, `environment = "prod"`, `owner = "ozan"`, `course = "cse415"`, `managed-by = "terraform"`.
 - Cost: scale to zero (Container Apps min replicas 0), short log retention, no NAT/VPN gateways, no VNets/VPCs, no Lambda in a VPC.
-- The S3 trigger on `cloudshop-app-files-*` (prefix `orders/`) must keep `filter_suffix = ".json"`. The API's smoke-test probe writes `orders/probe/<id>.probe`, inside the role's `orders/*` right, and only the suffix keeps those files away from the receipt Lambda. Real orders are `orders/<id>.json`.
+- The S3 trigger on `cloudshop-app-files-*` must keep `filter_prefix = "orders/"` and `filter_suffix = ".json"`. Real orders are `orders/<id>.json`. The Step 3 smoke-test probe writes the fixed key `orders/federation-probe.json` (overwritten each call), which also starts the receipt Lambda, so the Lambda must skip that key until Step 4 removes the probe.
 
 ## Terraform wiring
 
@@ -92,12 +92,12 @@ Azure stack (`infra/azure/`):
 
 AWS stack (`infra/aws/`):
 - In `infra/aws`: `terraform init -backend=false && terraform validate`.
-- tflint: the same Docker command as for the Azure stack, run in `infra/aws` (aws rule set 0.50.0). checkov: see "Repo-wide checks" (8 inline skips here, each with a reason).
+- tflint: the same Docker command as for the Azure stack, run in `infra/aws` (aws rule set 0.50.0). checkov: see "Repo-wide checks" (12 inline skips here, each with a reason: 8 in `lambda.tf`, 4 in `storage.tf`).
 - A real plan is run by Ozan only: "Run a plan from your laptop (AWS)" in `docs/step-2-walking-skeleton.md`.
 - `terraform fmt -check -recursive infra` also flags the gitignored `infra/bootstrap/aws/terraform.tfvars` on the laptop; CI never sees that file.
 
 Repo-wide checks (run from the repo root; `pr.yml` job `iac` runs the same, with the images pinned by digest):
-- checkov: `docker run --rm -v "$PWD":/tf:ro -w /tf bridgecrew/checkov:3.4.14 --config-file .checkov.yaml`. Scans Terraform (both stacks and the bootstrap), the Dockerfile and the workflows. Expected: 0 failed, 19 skipped, all inline with a reason. Never add repo-wide skips to `.checkov.yaml`.
+- checkov: `docker run --rm -v "$PWD":/tf:ro -w /tf bridgecrew/checkov:3.4.14 --config-file .checkov.yaml`. Scans Terraform (both stacks and the bootstrap), the Dockerfile and the workflows. Expected: 0 failed, 23 skipped, all inline with a reason. Never add repo-wide skips to `.checkov.yaml`.
 - actionlint (with shellcheck for the `run:` scripts): `docker run --rm -v "$PWD":/repo:ro -w /repo rhysd/actionlint:1.7.12 -color`. Expected: no output. It doesn't know every action's inputs (e.g. `Azure/static-web-apps-deploy`): check those against the pinned `action.yml`.
 - Pin a new action: `git ls-remote https://github.com/<owner>/<repo> refs/tags/<tag> 'refs/tags/<tag>^{}'`. Use the `^{}` (peeled) commit if present, and write `@<sha> # <tag>`.
 

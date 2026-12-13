@@ -1,6 +1,8 @@
 # ---------------------------------------------------------------------------
 # Receipt Lambda. A no-op in Step 2; in Step 4 it turns order JSON from S3 into
 # a PDF receipt and calls the API back at API_BASE_URL.
+# Its S3 trigger lives in storage.tf. The role still needs no S3 rights: the
+# Lambda gets the event, not the object (Step 4 adds the S3 permissions).
 # ---------------------------------------------------------------------------
 
 locals {
