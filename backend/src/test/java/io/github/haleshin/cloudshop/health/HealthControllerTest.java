@@ -9,12 +9,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
 import org.springframework.test.web.servlet.MockMvc;
 
 // Two origins with a space after the comma, as an operator might type them in the env var.
-@WebMvcTest(properties = "app.cors.allowed-origins=https://shop.example, http://localhost:4200")
+// The full app: a @WebMvcTest slice would leave out our SecurityFilterChains, which now do CORS.
+@SpringBootTest(properties = "app.cors.allowed-origins=https://shop.example, http://localhost:4200")
+@AutoConfigureMockMvc
 class HealthControllerTest {
 
     @Autowired

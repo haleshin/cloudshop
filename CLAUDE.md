@@ -59,7 +59,7 @@ docs/                    one runbook per step
 - AWS IAM roles must be named `cloudshop-app-*` and set `permissions_boundary` to the boundary ARN (GitHub variable `AWS_APP_BOUNDARY_ARN`). Buckets `cloudshop-app-*`, secrets `cloudshop-*`. Anything else is outside the boundary or the deploy role.
 - Tags on everything: `project = "cloudshop"`, `environment = "prod"`, `owner = "ozan"`, `course = "cse415"`, `managed-by = "terraform"`.
 - Cost: scale to zero (Container Apps min replicas 0), short log retention, no NAT/VPN gateways, no VNets/VPCs, no Lambda in a VPC.
-- The S3 trigger on `cloudshop-app-files-*` must keep `filter_prefix = "orders/"` and `filter_suffix = ".json"`. Real orders are `orders/<id>.json`. The Step 3 smoke-test probe writes the fixed key `orders/federation-probe.json` (overwritten each call), which also starts the receipt Lambda, so the Lambda must skip that key until Step 4 removes the probe.
+- The S3 trigger on `cloudshop-app-files-*` must keep `filter_prefix = "orders/"` and `filter_suffix = ".json"`. Real orders are `orders/<id>.json`. The Step 3 probe endpoint is gone (Step 4, Slice 3), but its last object `orders/federation-probe.json` stays until the 90-day lifecycle removes it, so the Lambda must skip it: it handles only `orders/<UUID>.json` (Slice 5).
 
 ## Terraform wiring
 
@@ -82,8 +82,10 @@ Backend (`backend/`):
 - `cd backend && ./mvnw verify`: compile, run the tests, build `target/cloudshop-api-*.jar`. The wrapper downloads Maven 3.10.2 on first use (checksum-verified).
 - `docker build -t cloudshop-api:dev backend`: build the image (run from the repo root).
 - `docker run --rm -p 8080:8080 cloudshop-api:dev`, then `curl localhost:8080/health` → `{"status":"UP"}`. Set CORS origins with `-e APP_CORS_ALLOWED_ORIGINS=https://a.example,https://b.example`.
-- AWS: without `APP_AWS_ROLE_ARN` the app has no Azure or AWS beans (laptop, tests). In the cloud it also needs `APP_AWS_BUCKET`, `APP_AWS_TOKEN_AUDIENCE` and `AZURE_CLIENT_ID`, or it fails at startup. Never name these `AWS_*` (see `docs/step-3-federation.md`).
-- `curl -X POST localhost:8080/internal/probe/aws`: the Step 3 federation probe. 404 unless `APP_PROBE_ENABLED=true`. On the laptop, even with dummy `APP_AWS_*` values, it can only answer 502 (no managed identity there).
+- AWS: without `APP_AWS_ROLE_ARN` the app has no AWS beans, and without `AZURE_CLIENT_ID` no Azure credential (laptop, tests). In the cloud it also needs `APP_AWS_BUCKET`, `APP_AWS_TOKEN_AUDIENCE` and `AZURE_CLIENT_ID`, or it fails at startup. Never name these `AWS_*` (see `docs/step-3-federation.md`).
+- `curl localhost:8080/api/products` → 12 products `[{id,title,price,thumbnail}]`, fetched from DummyJSON on first use and cached 1 h (needs internet; 502 only if it never loaded).
+- `curl -i localhost:8080/api/cart` (also `/api/me`, `/api/orders`) → 401 with `WWW-Authenticate: Bearer …`. A token without the `access_as_user` scope gets 403.
+- Sign-in: `APP_ENTRA_TENANT_ID` and `APP_ENTRA_API_CLIENT_ID` (set by `infra/azure/api.tf`). Without both (laptop, tests) every bearer token gets 401; with only one the app fails at startup. Startup never calls Entra: the signing keys load on the first token.
 
 Lambda (`functions/receipt/`):
 - `cd functions/receipt && ./mvnw verify`: compile, run the tests, build the shaded jar `target/receipt.jar` (handler `io.github.haleshin.cloudshop.receipt.ReceiptHandler::handleRequest`). The jar is reproducible: the same sources give the same SHA-256.

@@ -44,7 +44,7 @@ Added during planning:
 - **The federated `StsClient` bean is removed** (only the probe used it). The swap client stays.
 - **HMAC test vector**: the same fixed secret, timestamp, body and expected hex are used in the Lambda's and the API's tests, so the two sides provably agree.
 - **One-page UI**: no Angular routes, apart from the `/redirect` bridge in `main.ts`.
-- **DummyJSON timeouts**: connect 2 s (on the JDK `HttpClient`), read 5 s (`JdkClientHttpRequestFactory.setReadTimeout`). They are the properties `app.catalog.connect-timeout` and `read-timeout`, so a test can shorten them.
+- **DummyJSON timeouts**: connect 2 s (on the JDK `HttpClient`), read 5 s (`JdkClientHttpRequestFactory.setReadTimeout`). They are the properties `app.products.connect-timeout` and `read-timeout`, so a test can shorten them.
 - **Terraform unit tests** (how the infra slices meet "every slice adds a test"; CI runs them from slice 7):
   - `terraform test` with `mock_provider` in both stacks, offline.
   - `command = apply`: under `plan`, mocked computed attributes stay unknown and asserts on them fail. With mocks, `apply` is still offline.
@@ -112,7 +112,8 @@ Cost:
 | azurerm / azuread / aws | unchanged: 4.81.0 / 3.10.0 / 6.75.0 | |
 | azure-cosmos | 4.83.0 from `azure-sdk-bom` 1.3.10 | both newest; Netty and Reactor: F1 |
 | reactor-bom (override) | 2025.0.7 | reactor-core 3.8.7, reactor-netty 1.3.7 = Azure's set |
-| Spring Security | 7.2.0 (Boot-managed) | `spring-boot-starter-security`, `spring-boot-starter-oauth2-resource-server`; test: `spring-boot-starter-security-test` |
+| Spring Security | 7.2.0 (Boot-managed) | `spring-boot-starter-security-oauth2-resource-server` (Boot 4 name; brings `-security`); test: `spring-boot-starter-security-oauth2-resource-server-test` |
+| RestClient | Boot-managed | `spring-boot-starter-restclient`; test: `spring-boot-starter-restclient-test` |
 | AWS SDK BOM (API and Lambda) | 2.60.4 (newest) | Lambda: `s3`, `secretsmanager`, `url-connection-client`. Excluded: `apache5-client`, `apache-client`, `netty-nio-client` |
 | Apache PDFBox | 3.0.8 (newest 3.x) | `org.apache.pdfbox:pdfbox` |
 | Lambda JSON | Jackson 3, `tools.jackson.core:jackson-databind` 3.1.8 | the version Boot 4.2.0 gives the API (3.3.0 exists; staying with the API's version) |
@@ -162,7 +163,7 @@ Cost:
 | `APP_RECEIPT_CALLBACK_SECRET` | `app.receipt.callback-secret` | secretRef `receipt-callback-secret` (Key Vault) |
 | unchanged | | `APP_CORS_ALLOWED_ORIGINS`, `AZURE_CLIENT_ID`, `APP_AWS_ROLE_ARN`, `APP_AWS_BUCKET`, `APP_AWS_TOKEN_AUDIENCE` |
 
-Fixed in `application.yaml`: `app.catalog.base-url: https://dummyjson.com`, `app.catalog.limit: 30`, `app.catalog.connect-timeout: 2s`, `app.catalog.read-timeout: 5s`, `app.receipt.link-minutes: 5`, `app.receipt.max-skew-seconds: 300`.
+Fixed in `application.yaml`: `app.products.base-url: https://dummyjson.com`, `app.products.connect-timeout: 2s`, `app.products.read-timeout: 5s` (the limit, 12, is in the code), `app.receipt.link-minutes: 5`, `app.receipt.max-skew-seconds: 300`.
 
 **Lambda env vars**: `API_BASE_URL` (existing), `RECEIPT_CALLBACK_SECRET_ARN` (new).
 
@@ -180,8 +181,8 @@ Fixed in `application.yaml`: `app.catalog.base-url: https://dummyjson.com`, `app
 | Route | Auth | Answer |
 |---|---|---|
 | `GET /health` | public | unchanged |
-| `GET /api/products` | public | `[{id,title,description,category,price,thumbnail}]`: 30 items from DummyJSON, cached 1 h. A stale copy is kept if a fetch fails; 502 if there is none |
-| `GET /api/me` | token | `{"userId":"<oid>"}` |
+| `GET /api/products` | public | `[{id,title,price,thumbnail}]`: 12 items from DummyJSON (`?limit=12&select=title,price,thumbnail`), cached 1 h. A stale copy is kept if a fetch fails; 502 `CatalogUnavailable` if there is none |
+| `GET /api/me` | token | `{"userId":"<oid>","name":"<name, else preferred_username>"}` |
 | `GET /api/cart` | token | `{items:[{productId,title,unitPrice,quantity,lineTotal}],total,currency:"USD"}`, priced from the catalog |
 | `PUT /api/cart/items/{productId}` | token | body `{"quantity":1..10}` → the cart. Unknown product → 404 |
 | `DELETE /api/cart/items/{productId}` | token | → the cart |
@@ -197,7 +198,7 @@ Fixed in `application.yaml`: `app.catalog.base-url: https://dummyjson.com`, `app
 - `scp` includes `access_as_user` (`SCOPE_access_as_user`);
 - an `oid` is present.
 
-Sessions are stateless, and CSRF is off (bearer tokens only). CORS goes through Spring Security for `/health` and `/api/**`: methods GET, PUT, POST, DELETE; headers Authorization and Content-Type.
+No token or a bad one → 401; a valid token without the scope → 403 `insufficient_scope`. Anything not listed → 401 (403 with a token). Sessions are stateless, and CSRF is off (bearer tokens only). Spring Security 7 also serves `/.well-known/oauth-protected-resource` (RFC 9728, linked from every 401; it can't be switched off): it names the tenant's issuer and the scope, and says tokens are not certificate-bound. CORS goes through Spring Security for `/health` and `/api/**`: methods GET, PUT, POST, DELETE; headers Authorization and Content-Type.
 
 **Contracts:**
 - **Order JSON** (`orders/<uuid>.json`): `{"orderId","userId","createdAt","currency":"USD","items":[{"productId","title","unitPrice","quantity","lineTotal"}],"total"}`. Money is JSON numbers, read as BigDecimal on both sides.
@@ -308,31 +309,34 @@ Sessions are stateless, and CSRF is off (bearer tokens only). CORS goes through 
 
 ## Slice 3: Backend, sign-in and products (`backend/`)
 
-- [ ] `pom.xml`: `spring-boot-starter-security`, `spring-boot-starter-oauth2-resource-server`; test `spring-boot-starter-security-test`.
-- [ ] Remove the probe: delete `probe/AwsProbeController`, `AwsProbeControllerTest` and `AwsProbeDisabledTest`, and drop `app.probe` from `application.yaml`.
-- [ ] `aws/AwsConfig`:
-  - drop the federated `stsClient` bean;
-  - the F6 stale/prefetch times;
-  - add an `S3Presigner` bean.
-- [ ] `TokenCredential` moves to a new `azure/AzureConfig` (only when `app.azure.client-id` is set), shared by AWS and Cosmos.
-- [ ] `security/EntraProperties` (tenantId, apiClientId).
-- [ ] `security/SecurityConfig`, with two chains:
-  - `/internal/**` first: permitAll, no resource server, stateless, CSRF off.
-  - The main chain, as in "API routes". Its `JwtDecoder` uses the v2 JWKS URI with issuer, audience and `oid` validators. Without a tenant (the laptop), every token gets a 401.
-- [ ] `security/CurrentUser`: the `oid` from the `Jwt`.
-- [ ] `config/CorsConfig` → a `CorsConfigurationSource` bean used by Security.
-- [ ] `catalog/CatalogProperties` (base URL, limit, connect timeout 2 s, read timeout 5 s) and `catalog/Product`.
-- [ ] `catalog/CatalogService`: a RestClient on `JdkClientHttpRequestFactory`, with `HttpClient.connectTimeout` and `setReadTimeout` from the properties (F8). A 1 h cache; any fetch error keeps the stale copy.
-- [ ] `catalog/CatalogController`, `me/MeController`.
-- [ ] Tests:
-  - catalog with `MockRestServiceServer`: maps the fields, caches, keeps the stale copy, 502 when there is none;
-  - **a timeout falls back to the stale copy**: a JDK `HttpServer` answers the first fetch, then stalls longer than a shortened `read-timeout` (200 ms). After the cache expires (moved clock), the second call returns the first list;
-  - the defaults give the factory 2 s / 5 s;
-  - security: `/api/me` gives 401 without a token, 403 without the scope, and 200 with `jwt()` + scope, returning the oid; products are public;
-  - `JwtDecoder` validators reject a wrong `iss`, a wrong `aud` and a missing `oid`;
-  - the existing Health/CORS tests still pass;
-  - `CloudshopApplicationTests`: no cloud beans, no `TokenCredential`.
-- [ ] CLAUDE.md → Commands: remove the probe lines, add `APP_ENTRA_*`.
+- [x] `pom.xml`: `spring-boot-starter-security-oauth2-resource-server`, `spring-boot-starter-restclient`; test: their `-test` starters (Boot 4 names).
+- [x] Remove the probe: `probe/AwsProbeController`, `AwsProbeControllerTest` and `AwsProbeDisabledTest` deleted; `app.probe` dropped from `application.yaml`; the probe lines in CLAUDE.md replaced.
+- [x] `aws/AwsConfig`:
+  - the federated `stsClient` bean is gone (only the probe used it); the swap client stays, not injectable;
+  - the F6 stale/prefetch times (6 / 10 min);
+  - an `S3Presigner` bean.
+- [x] `TokenCredential` moved to `azure/AzureConfig` (only when `app.azure.client-id` is set), shared by AWS and, in Slice 4, Cosmos.
+- [x] `security/EntraProperties` (`app.entra.tenant-id`, `api-client-id` = `APP_ENTRA_*`, as `api.tf` already sets). Only one of the two set → startup fails.
+- [x] `security/JwtDecoderConfig`: the v2 JWKS URI, lazy (no call at startup); validators: exp/nbf, issuer, audience (`JwtAudienceValidator`), `oid` present. Without a tenant (the laptop), a decoder that rejects every token (401).
+- [x] `security/SecurityConfig`, two chains:
+  - `/internal/**` first: `POST /internal/orders/*/receipt-ready` permitAll, the rest denied; no resource server, stateless, CSRF off.
+  - The main chain, as in "API routes". ERROR dispatches are permitted, or a 404 on an allowed route would become a 401 on `/error`.
+  - The RFC 9728 metadata Spring Security 7 always serves is made truthful (`tls_client_certificate_bound_access_tokens: false`, the issuer and scope when configured).
+- [x] `security/CurrentUser` `(id, name)`: `oid`; `name`, else `preferred_username`.
+- [x] `config/CorsConfig` → a `CorsConfigurationSource` bean used by Security: `/health` GET; `/api/**` GET, PUT, POST, DELETE with `Authorization`, `Content-Type`.
+- [x] `products/` (was planned as `catalog/`): `ProductsProperties` (base URL, connect 2 s, read 5 s), `Product` (`BigDecimal` price), `ProductsConfig` (RestClient on `JdkClientHttpRequestFactory`, F8), `ProductCatalog` (12 items, 1 h cache, stale on error, `find(id)`), `ProductController` (502 `CatalogUnavailable`).
+- [x] `me/MeController`: `{userId, name}`.
+- [x] Tests (54, all offline):
+  - catalog with `MockRestServiceServer`: the exact URL, the mapping, the 1 h cache, refetch, the stale copy, 502 when there is none (and a failure isn't cached), `find`;
+  - a timeout falls back to the stale copy: a JDK `HttpServer` stalls past a 200 ms read timeout; the call returns the first list in well under 3 s;
+  - `CloudshopApplicationTests`: the defaults are `https://dummyjson.com`, 2 s, 5 s; no cloud beans, no `TokenCredential`, no `S3Presigner`; exactly the two chains;
+  - security (full app, real chains): `/api/cart`, `/api/orders`, `/api/me` → 401 + `WWW-Authenticate: Bearer` without a token, 403 `insufficient_scope` with `jwt()` without the scope; `/api/cart` with the scope → 404 (allowed, no controller yet); a real token on the laptop → 401 `invalid_token`; `/api/me` → the oid and name; products public, 502 body; unknown routes denied; the callback path with `Bearer junk` → 404 and no `WWW-Authenticate`; CORS preflight (DELETE, `authorization,content-type`) from the allowed origin passes without a token, another origin → 403;
+  - `JwtDecoderConfig`: rejects another `iss` (and the v1 issuer), another `aud`, a missing `oid`, an expired token; the context with Entra settings builds a `NimbusJwtDecoder` offline; only the tenant set → the startup error names `APP_ENTRA_API_CLIENT_ID`;
+  - `EntraConfiguredTest`: the metadata names the tenant's issuer and `api://<id>/access_as_user`;
+  - `CurrentUser`; `AwsConfig` (presigner, 6 / 10 min, the swap client not injectable, missing `AZURE_CLIENT_ID` fails); `AzureConfig` makes no credential without a client ID;
+  - the Health/CORS tests run on the full app now (a `@WebMvcTest` slice would miss our filter chains).
+- [x] `docker build`, then `docker run` with no env vars: `/health` UP, `/api/products` 12 items from DummyJSON, `/api/me` and `/api/cart` 401, an unsigned `POST /internal/orders/x/receipt-ready` 404 (not 401).
+- [x] CLAUDE.md → Commands: the probe line removed; products, the 401s and `APP_ENTRA_*` added.
 
 ## Slice 4: Backend, cart, orders and receipts (`backend/`)
 
@@ -468,13 +472,15 @@ Sessions are stateless, and CSRF is off (bearer tokens only). CORS goes through 
   - `/health` is UP;
   - `/api/products` gives 200 (needs internet);
   - `/api/me` gives 401;
-  - `/api/cart` gives 404 (no Cosmos).
+  - `/api/cart` gives 401 without a token (with one and no Cosmos: 404).
 - **Lambda**: `cd functions/receipt && ./mvnw verify`, twice: the same `receipt.jar` SHA-256.
 - **Frontend**: `npm ci && npx ng test --watch=false && npx ng build`. `ng serve` against the local container shows the one page with the product grid; the cart sidebar asks you to sign in.
 
 ## Later slices / later steps
 
 Add here anything noticed during Step 4 that belongs to a later slice or step.
+
+- Slice 6: products have only `id`, `title`, `price` and `thumbnail` (no description or category); the grid shows those.
 
 - Step 5: after `terraform destroy` the vault stays soft-deleted for 7 days (no purge, F2). The Secrets Manager secret is deleted at once (`recovery_window_in_days = 0`).
 - Dependabot (from Step 2): cover both Maven BOMs, the reactor-bom override and npm.

@@ -1,31 +1,40 @@
 package io.github.haleshin.cloudshop.aws;
 
+import java.time.Duration;
+
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import com.azure.core.credential.TokenCredential;
-import com.azure.identity.ManagedIdentityCredentialBuilder;
 
 import io.github.haleshin.cloudshop.azure.AzureProperties;
 import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleWithWebIdentityCredentialsProvider;
 
 /**
  * Azure to AWS federation, without any stored key:
- * the managed identity gets an Entra token, STS swaps it for 1-hour credentials of the role
- * {@code cloudshop-app-api}, and the S3 and STS clients use those. The SDK renews them by itself
- * shortly before they expire. Nothing calls Azure or AWS at startup; the first call happens on
- * the first request that needs AWS.
+ * the managed identity ({@code AzureConfig}) gets an Entra token, STS swaps it for 1-hour credentials
+ * of the role {@code cloudshop-app-api}, and the S3 client and the S3 presigner use those. The SDK
+ * renews them by itself before they expire. Nothing calls Azure or AWS at startup; the first call
+ * happens on the first request that needs AWS.
  */
 @Configuration(proxyBeanMethods = true)
 @ConditionalOnAwsRole
 public class AwsConfig {
 
+    /**
+     * A presigned URL dies when the credentials that signed it expire. Renewing 10 minutes ahead,
+     * and never signing with less than 6 minutes left, keeps a 5-minute receipt link alive for its
+     * full 5 minutes (the SDK defaults, 5 and 1 minutes, could cut it to 1).
+     */
+    static final Duration STALE_TIME = Duration.ofMinutes(6);
+    static final Duration PREFETCH_TIME = Duration.ofMinutes(10);
+
     private final AwsProperties aws;
-    private final AzureProperties azure;
     private final Region region;
 
     public AwsConfig(AwsProperties aws, AzureProperties azure) {
@@ -35,19 +44,12 @@ public class AwsConfig {
         require(aws.tokenAudience(), "app.aws.token-audience (APP_AWS_TOKEN_AUDIENCE)");
         require(azure.clientId(), "app.azure.client-id (AZURE_CLIENT_ID)");
         this.aws = aws;
-        this.azure = azure;
         this.region = Region.of(aws.region());
-    }
-
-    /** The user-assigned identity id-cloudshop-api, through the Container Apps identity endpoint. */
-    @Bean
-    public TokenCredential managedIdentityCredential() {
-        return new ManagedIdentityCredentialBuilder().clientId(azure.clientId()).build();
     }
 
     /**
      * Calls AssumeRoleWithWebIdentity, which is not signed: the Entra token is the proof.
-     * Not autowirable, so other beans only ever get the federated {@link #stsClient()}.
+     * Only the credentials provider below uses it, so it is not injectable elsewhere.
      */
     @Bean(autowireCandidate = false)
     public StsClient webIdentityStsClient() {
@@ -66,6 +68,8 @@ public class AwsConfig {
         return StsAssumeRoleWithWebIdentityCredentialsProvider.builder()
                 .stsClient(webIdentityStsClient())
                 .refreshRequest(request)
+                .staleTime(STALE_TIME)
+                .prefetchTime(PREFETCH_TIME)
                 .build();
     }
 
@@ -74,10 +78,10 @@ public class AwsConfig {
         return S3Client.builder().region(region).credentialsProvider(awsCredentials).build();
     }
 
-    /** STS with the federated credentials (GetCallerIdentity: "who am I in AWS?"). */
+    /** Signs short-lived download links locally; it makes no call to AWS. */
     @Bean
-    public StsClient stsClient(StsAssumeRoleWithWebIdentityCredentialsProvider awsCredentials) {
-        return StsClient.builder().region(region).credentialsProvider(awsCredentials).build();
+    public S3Presigner s3Presigner(StsAssumeRoleWithWebIdentityCredentialsProvider awsCredentials) {
+        return S3Presigner.builder().region(region).credentialsProvider(awsCredentials).build();
     }
 
     private static void require(String value, String name) {
