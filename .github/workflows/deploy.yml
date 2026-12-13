@@ -5,6 +5,8 @@ name: deploy
 #           the built SPA as workflow artifacts
 #   deploy  waits for approval on the prod environment, then:
 #           Azure plan + apply -> AWS plan + apply -> config.json -> SPA upload -> smoke tests
+#           (/health and CORS, API endpoints, a synthetic order to receipt, config.json,
+#           the Lambda's empty event)
 # Only this workflow changes the cloud.
 
 on:
@@ -108,7 +110,8 @@ jobs:
     needs: build
     if: github.ref == 'refs/heads/main' # a manual run from another branch never deploys
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # A first Cosmos DB account alone can take 10 minutes or more to create (F11).
+    timeout-minutes: 45
     environment:
       name: prod # required reviewer; the OIDC subject becomes repo:<owner>/<repo>:environment:prod
       url: ${{ steps.azure.outputs.web_url }}
@@ -130,6 +133,10 @@ jobs:
       TF_VAR_azure_tfstate_container: ${{ vars.AZURE_TFSTATE_CONTAINER }}
       TF_VAR_deploy_principal_id: ${{ vars.AZURE_GH_DEPLOY_PRINCIPAL }}
       TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}
+      # Azure stack: the plan identity reads the Key Vault secret on PR plans (F5);
+      # Ozan gets read-only portal access to Cosmos and the vault.
+      TF_VAR_plan_principal_id: ${{ vars.AZURE_GH_PLAN_PRINCIPAL }}
+      TF_VAR_owner_principal_id: ${{ vars.AZURE_OWNER_PRINCIPAL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -176,12 +183,20 @@ jobs:
           api_url=$(terraform output -raw api_url)
           web_url=$(terraform output -raw static_web_app_url)
           swa_name=$(terraform output -raw static_web_app_name)
+          # Public identifiers for the SPA's config.json (none of them is a secret).
+          tenant_id=$(terraform output -raw tenant_id)
+          web_client_id=$(terraform output -raw web_client_id)
+          api_scope=$(terraform output -raw api_scope)
           {
             echo "api_url=$api_url"
             echo "web_url=$web_url"
             echo "swa_name=$swa_name"
+            echo "tenant_id=$tenant_id"
+            echo "web_client_id=$web_client_id"
+            echo "api_scope=$api_scope"
           } >> "$GITHUB_OUTPUT"
           echo "API: $api_url  Web: $web_url"
+          echo "SPA client: $web_client_id  Scope: $api_scope"
 
       # ---- AWS -----------------------------------------------------------------
       - name: AWS login (deploy role)
@@ -205,15 +220,31 @@ jobs:
           terraform apply -lock-timeout=5m aws.tfplan
           rm -f aws.tfplan
           function_name=$(terraform output -raw receipt_function_name)
-          echo "function_name=$function_name" >> "$GITHUB_OUTPUT"
+          files_bucket=$(terraform output -raw files_bucket)
+          {
+            echo "function_name=$function_name"
+            echo "files_bucket=$files_bucket"
+          } >> "$GITHUB_OUTPUT"
 
       # ---- SPA -------------------------------------------------------------------
       # One build works everywhere: only config.json differs.
+      # Only public identifiers: the page needs them to sign in and to send GA4 events.
       - name: SPA - write config.json
         env:
           API_URL: ${{ steps.azure.outputs.api_url }}
+          TENANT_ID: ${{ steps.azure.outputs.tenant_id }}
+          WEB_CLIENT_ID: ${{ steps.azure.outputs.web_client_id }}
+          API_SCOPE: ${{ steps.azure.outputs.api_scope }}
+          GA4_ID: ${{ vars.GA4_MEASUREMENT_ID }}
         run: |
-          jq -n --arg url "$API_URL" '{apiBaseUrl: $url}' > web-dist/config.json
+          if [ -z "$GA4_ID" ]; then
+            echo "::warning::GA4_MEASUREMENT_ID is empty: the page will send no analytics"
+          fi
+          jq -n --arg url "$API_URL" --arg tenant "$TENANT_ID" --arg client "$WEB_CLIENT_ID" \
+                --arg scope "$API_SCOPE" --arg ga4 "$GA4_ID" \
+            '{apiBaseUrl: $url,
+              entra: {tenantId: $tenant, clientId: $client, apiScope: $scope},
+              ga4MeasurementId: $ga4}' > web-dist/config.json
           cat web-dist/config.json
 
       - name: Azure login (deploy identity)
@@ -279,67 +310,179 @@ jobs:
           echo "::error::$API_URL/health did not answer UP"
           exit 1
 
-      # Proves the whole chain on every deploy: the API's managed identity gets an Entra
-      # token, swaps it at AWS STS for the cloudshop-app-api role, writes
-      # orders/federation-probe.json, and is denied reading it back (only a 200 carries
-      # assumedRole and etag). The new revision, the Entra service principal and the IAM
-      # role can each take a minute to settle: up to 12 tries, 10 s apart. A readable
-      # read-back (500 LeastPrivilegeViolation) fails at once: waiting won't fix a policy.
-      # That key also starts the receipt Lambda. Its log line is only a warning if missing:
-      # CloudWatch delivery can lag, and the probe itself has already passed.
-      - name: Smoke test - Azure to AWS federation
+      # The API without a user: products are public, the cart needs a token, and the
+      # receipt callback answers only to its HMAC signature. Every check runs; the step
+      # fails at the end if any of them failed.
+      - name: Smoke test - API endpoints
         env:
           API_URL: ${{ steps.azure.outputs.api_url }}
+          WEB_URL: ${{ steps.azure.outputs.web_url }}
+        run: |
+          body="$RUNNER_TEMP/smoke-body.json"
+          headers="$RUNNER_TEMP/smoke-headers.txt"
+          failed=0
+
+          # header <lowercase name>: that header from the last call's response ('' if absent)
+          header() {
+            tr -d '\r' < "$headers" | awk -F': ' -v name="$1" 'tolower($1) == name {print $2}'
+          }
+
+          # 1. Products, from the API's DummyJSON catalog. DummyJSON is outside our
+          #    control: up to 6 tries, 10 s apart.
+          for try in $(seq 1 6); do
+            rm -f "$body"
+            if curl --silent --show-error --fail --max-time 20 --output "$body" "$API_URL/api/products" \
+               && jq -e 'type == "array" and length > 0
+                         and all(.[]; has("id") and has("title") and has("price"))' "$body" > /dev/null; then
+              echo "GET /api/products: $(jq length "$body") products (try $try)"
+              break
+            fi
+            if [ "$try" -eq 6 ]; then
+              echo "::error::GET /api/products: no non-empty list of {id, title, price} after 6 tries"
+              failed=1
+            else
+              echo "Try $try: no products yet"
+              sleep 10
+            fi
+          done
+
+          # 2. The cart without a token: Spring Security's 401 with a Bearer challenge.
+          rm -f "$headers"
+          code=$(curl --silent --show-error --max-time 20 --dump-header "$headers" --output /dev/null \
+                   --write-out '%{http_code}' "$API_URL/api/cart") || code="000"
+          challenge=$(header www-authenticate)
+          if [ "$code" = 401 ] && [[ "$challenge" == Bearer* ]]; then
+            echo "GET /api/cart without a token: 401, WWW-Authenticate: $challenge"
+          else
+            echo "::error::GET /api/cart without a token: expected 401 with WWW-Authenticate: Bearer, got HTTP $code and '$challenge'"
+            failed=1
+          fi
+
+          # 3. The browser's preflight before a PUT /api/cart with a token, from the SWA origin.
+          rm -f "$headers"
+          code=$(curl --silent --show-error --max-time 20 --request OPTIONS \
+                   --header "Origin: $WEB_URL" \
+                   --header "Access-Control-Request-Method: PUT" \
+                   --header "Access-Control-Request-Headers: authorization,content-type" \
+                   --dump-header "$headers" --output /dev/null --write-out '%{http_code}' \
+                   "$API_URL/api/cart") || code="000"
+          allowed=$(header access-control-allow-origin)
+          allowed_headers=$(header access-control-allow-headers)
+          if [[ "$code" == 2?? ]] && [ "$allowed" = "$WEB_URL" ] \
+             && [[ "${allowed_headers,,}" == *authorization* ]]; then
+            echo "Preflight PUT /api/cart from $WEB_URL: HTTP $code, headers allowed: $allowed_headers"
+          else
+            echo "::error::Preflight PUT /api/cart from $WEB_URL: expected 2xx allowing the origin and 'authorization', got HTTP $code, origin '$allowed', headers '$allowed_headers'"
+            failed=1
+          fi
+
+          # 4. The Lambda's callback, unsigned: the HMAC check answers 401 InvalidSignature
+          #    before anything else, with no Bearer challenge (that would mean Spring
+          #    Security answered instead). The order ID is random and never exists.
+          order_id=$(cat /proc/sys/kernel/random/uuid)
+          rm -f "$headers" "$body"
+          code=$(curl --silent --show-error --max-time 20 --request POST \
+                   --header "Content-Type: application/json" --data '{}' \
+                   --dump-header "$headers" --output "$body" --write-out '%{http_code}' \
+                   "$API_URL/internal/orders/$order_id/receipt-ready") || code="000"
+          challenge=$(header www-authenticate)
+          if [ "$code" = 401 ] && [ -z "$challenge" ] \
+             && jq -e '.error == "InvalidSignature"' "$body" > /dev/null 2>&1; then
+            echo "Unsigned callback: 401 InvalidSignature, no WWW-Authenticate"
+          else
+            echo "::error::Unsigned POST /internal/orders/<uuid>/receipt-ready: expected 401 InvalidSignature without WWW-Authenticate, got HTTP $code and '$challenge'"
+            [ -s "$body" ] && cat "$body" && echo
+            failed=1
+          fi
+
+          if [ "$failed" != 0 ]; then
+            exit 1
+          fi
+
+      # F3: the receipt chain, on every deploy. A fake order goes into S3 exactly as the
+      # API writes it (OrderFile). S3 starts the Lambda, which reads it, writes
+      # receipts/<id>.pdf, reads the callback secret from Secrets Manager and calls the
+      # API, signed. The API checks the signature before it looks the order up, so
+      # callback=404 (no such order) means the signature was accepted: Key Vault and
+      # Secrets Manager hold the same secret. callback=401 means they don't. The Lambda
+      # logs that line only after the PDF is written. Both objects are deleted at the
+      # end, pass or fail. (The API's own federation, managed identity -> STS -> S3, is
+      # proven only by a real checkout.)
+      - name: Smoke test - synthetic order to receipt
+        env:
+          BUCKET: ${{ steps.aws.outputs.files_bucket }}
           FUNCTION_NAME: ${{ steps.aws.outputs.function_name }}
         run: |
           start_ms=$(date +%s%3N) # CloudWatch counts in milliseconds
-          body="$RUNNER_TEMP/probe-body.json"
-          passed=false
-          for try in $(seq 1 12); do
-            rm -f "$body"
-            code=$(curl --silent --show-error --max-time 30 --request POST \
-                     --output "$body" --write-out '%{http_code}' \
-                     "$API_URL/internal/probe/aws") || code="000"
-            echo "Try $try: HTTP $code"
-            if [ -s "$body" ]; then
-              cat "$body"
-              echo
-            fi
-            if jq -e '((.assumedRole // "") | contains(":assumed-role/cloudshop-app-api/"))
-                      and ((.etag // "") != "")' "$body" > /dev/null 2>&1; then
-              passed=true
-              break
-            fi
-            if jq -e '.error == "LeastPrivilegeViolation"' "$body" > /dev/null 2>&1; then
-              echo "::error::cloudshop-app-api can read orders/federation-probe.json back; it should only write orders/*. Retrying won't fix the policy."
-              exit 1
-            fi
-            if [ "$try" -lt 12 ]; then
-              sleep 10
-            fi
-          done
-          if [ "$passed" != true ]; then
-            echo "::error::$API_URL/internal/probe/aws did not prove the federation"
-            exit 1
-          fi
-          echo "Federation OK: $(jq -r '.assumedRole' "$body") wrote s3://$(jq -r '.bucket + "/" + .key' "$body")"
-
+          uuid=$(cat /proc/sys/kernel/random/uuid)
+          order_key="orders/$uuid.json"
+          receipt_key="receipts/$uuid.pdf"
+          order_file="$RUNNER_TEMP/synthetic-order.json"
           log_group="/aws/lambda/$FUNCTION_NAME"
-          for try in $(seq 1 12); do
-            if lines=$(aws logs filter-log-events --log-group-name "$log_group" \
-                         --start-time "$start_ms" --filter-pattern '"orders/federation-probe.json"' \
-                         --query 'events[].message' --output text) \
-               && [ -n "$lines" ]; then
-              echo "The receipt Lambda got the S3 event (try $try):"
-              echo "$lines"
-              exit 0
+
+          # Runs on every exit, pass or fail, and keeps the step's exit code.
+          # Deleting a key that doesn't exist (no receipt yet) also succeeds.
+          # shellcheck disable=SC2329 # called by the trap below
+          cleanup() {
+            local rc=$?
+            for key in "$order_key" "$receipt_key"; do
+              if aws s3api delete-object --bucket "$BUCKET" --key "$key" > /dev/null; then
+                echo "Deleted s3://$BUCKET/$key"
+              else
+                echo "::warning::Could not delete s3://$BUCKET/$key (the 90-day lifecycle will)"
+              fi
+            done
+            exit "$rc"
+          }
+          trap cleanup EXIT
+
+          # The API's order JSON, field for field and in its order; money as JSON numbers.
+          jq -nc --arg id "$uuid" --arg now "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" \
+            '{orderId: $id, userId: "00000000-0000-0000-0000-000000000000",
+              customerName: "Deploy smoke test", createdAt: $now, currency: "USD",
+              items: [{productId: 1, title: "Smoke test item", price: 1.00, quantity: 1, lineTotal: 1.00}],
+              total: 1.00}' > "$order_file"
+          cat "$order_file"
+          aws s3api put-object --bucket "$BUCKET" --key "$order_key" \
+            --content-type application/json --body "$order_file" > /dev/null
+          echo "Put s3://$BUCKET/$order_key"
+
+          # verdict <log text>: returns 0 (pass), 1 (fail) or 2 (no line for this order yet)
+          verdict() {
+            local results
+            results=$(grep -oE "callback=[^[:space:]]+ order=$uuid" <<< "$1" | cut -d' ' -f1 || true)
+            if [ -z "$results" ]; then
+              return 2
             fi
-            echo "Try $try: no Lambda log line yet"
-            if [ "$try" -lt 12 ]; then
+            if grep -qx 'callback=404' <<< "$results"; then
+              echo "Receipt chain OK: the Lambda wrote $receipt_key and the API accepted its signature (404: no such order)"
+              return 0
+            fi
+            if grep -qx 'callback=401' <<< "$results"; then
+              echo "::error::callback=401 order=$uuid: the two vaults disagree. The callback secret in Key Vault (API) differs from the one in Secrets Manager (Lambda)."
+              return 1
+            fi
+            echo "::error::order=$uuid got $(paste -sd ' ' <<< "$results"), expected callback=404"
+            return 1
+          }
+
+          for try in $(seq 1 18); do
+            lines=$(aws logs filter-log-events --log-group-name "$log_group" \
+                      --start-time "$start_ms" --filter-pattern "\"order=$uuid\"" \
+                      --query 'events[].message' --output text) || lines=""
+            result=0
+            verdict "$lines" || result=$?
+            if [ "$result" -ne 2 ]; then
+              echo "$lines"
+              exit "$result"
+            fi
+            echo "Try $try: no Lambda log line for order=$uuid yet"
+            if [ "$try" -lt 18 ]; then
               sleep 10
             fi
           done
-          echo "::warning::No log line for orders/federation-probe.json in $log_group within 2 minutes. The S3 -> Lambda trigger may be broken, or the logs are late."
+          echo "::error::No Lambda log line for order=$uuid in $log_group within 3 minutes: the S3 trigger, the Lambda (see its log) or late logs"
+          exit 1
 
       - name: Smoke test - SPA serves the new config.json
         env:
@@ -348,14 +491,15 @@ jobs:
         run: |
           for try in $(seq 1 12); do
             if curl --silent --show-error --fail --max-time 15 "$WEB_URL/config.json" \
-               | jq -e --arg url "$API_URL" '.apiBaseUrl == $url' > /dev/null; then
-              echo "$WEB_URL points at $API_URL (try $try)"
+               | jq -e --arg url "$API_URL" '.apiBaseUrl == $url
+                   and (.entra.clientId // "") != "" and (.entra.apiScope // "") != ""' > /dev/null; then
+              echo "$WEB_URL points at $API_URL, with the Entra client ID and API scope (try $try)"
               exit 0
             fi
             echo "Try $try: not there yet"
             sleep 10
           done
-          echo "::error::$WEB_URL/config.json does not point at $API_URL"
+          echo "::error::$WEB_URL/config.json: apiBaseUrl is not $API_URL, or entra.clientId or entra.apiScope is empty"
           exit 1
 
       - name: Smoke test - invoke the Lambda

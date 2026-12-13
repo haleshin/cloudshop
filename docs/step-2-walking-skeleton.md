@@ -196,9 +196,15 @@ terraform init -reconfigure \
 export TF_VAR_aws_account_id=$(terraform -chdir=../bootstrap/aws output -raw account_id)
 export TF_VAR_deploy_principal_id=$(terraform -chdir=../bootstrap/azure output -raw gh_deploy_principal_id)
 
+# From Step 4 on: two more (CI: AZURE_GH_PLAN_PRINCIPAL, AZURE_OWNER_PRINCIPAL).
+export TF_VAR_plan_principal_id=$(terraform -chdir=../bootstrap/azure output -raw gh_plan_principal_id)
+export TF_VAR_owner_principal_id=$(az ad signed-in-user show --query id -o tsv)
+
 # Any tag works: a plan never pulls the image.
 terraform plan -var "api_image=ghcr.io/haleshin/cloudshop-api:dev"
 ```
+
+From Step 4 on, the expected result is `Plan: 22 to add, 1 to change, 0 to destroy`: the Entra apps, Cosmos DB, Key Vault and their roles, the `random_*` values and the `time_sleep` (see `docs/step-4-features.md`, Slice 1). The 1 is `ca-cloudshop-api`. The Step 3 result was:
 
 From Step 3 on, the expected result is `Plan: 3 to add, 1 to change, 0 to destroy`. The 3 are the Entra app, its identifier URI and its service principal. The 1 is `ca-cloudshop-api`: the new env vars and the `dev` image tag. See `docs/step-3-federation.md`, Slice 1. The Step 2 result was:
 

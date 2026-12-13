@@ -33,5 +33,6 @@
       "Bash(gh api*)",
       "Bash(gh workflow run*)"
     ]
-  }
+  },
+  "includeCoAuthoredBy": false
 }

@@ -1,5 +1,27 @@
-<main>
+<header class="topbar">
   <h1>Cloudshop</h1>
+  <div class="user">
+    @if (auth.signedIn()) {
+      <span class="name">{{ auth.userName() }}</span>
+      <button type="button" (click)="auth.signOut()">Sign out</button>
+    } @else if (auth.configured()) {
+      <button type="button" class="primary" (click)="auth.signIn()">Sign in</button>
+    } @else {
+      <span class="muted">Sign-in not configured</span>
+    }
+  </div>
+</header>
+
+@if (auth.error()) {
+  <p class="error banner" role="alert">{{ auth.error() }}</p>
+}
+
+<main class="layout">
+  <app-product-grid />
+  <app-cart-sidebar />
+</main>
+
+<footer class="footer">
   @switch (status()) {
     @case ('checking') {
       <p class="status">Checking API…</p>
@@ -11,4 +33,4 @@
       <p class="status down">API unreachable</p>
     }
   }
-</main>
+</footer>

@@ -15,9 +15,9 @@ data "terraform_remote_state" "azure" {
   }
 
   # Used only while an output is missing from the Azure state: before the first
-  # Azure apply, or before the Azure side has applied Step 3 (PR plans, the
-  # laptop plan). The deploy applies Azure first, so it always gets real values.
-  # The check "azure_wiring" below warns while the placeholder is in use.
+  # Azure apply, or before the Azure side has applied Step 3 or Step 4 (PR plans,
+  # the laptop plan). The deploy applies Azure first, so it always gets real
+  # values. The check "azure_wiring" below warns while a placeholder is in use.
   defaults = {
     api_url                   = ""
     tenant_id                 = "00000000-0000-0000-0000-000000000000"
@@ -25,6 +25,7 @@ data "terraform_remote_state" "azure" {
     aws_federation_audience   = "api://00000000-0000-0000-0000-000000000000"
     aws_api_role_arn          = ""
     aws_files_bucket          = ""
+    receipt_callback_secret   = ""
   }
 }
 
@@ -60,5 +61,11 @@ check "azure_wiring" {
   assert {
     condition     = contains(["", local.files_bucket], local.azure.aws_files_bucket)
     error_message = "The Azure stack gives the API the bucket ${local.azure.aws_files_bucket}, but this stack creates ${local.files_bucket}."
+  }
+
+  # The value is the secret: never put it in this message.
+  assert {
+    condition     = local.azure.receipt_callback_secret != ""
+    error_message = "The Azure state has no receipt_callback_secret yet, so the placeholder (empty) is used. Expected until the Azure stack has applied Step 4; the deploy applies Azure first."
   }
 }

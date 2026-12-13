@@ -21,3 +21,8 @@ output "entra_oidc_provider_arn" {
   description = "IAM OIDC provider that trusts the tenant's Entra ID tokens."
   value       = aws_iam_openid_connect_provider.entra.arn
 }
+
+output "receipt_callback_secret_arn" {
+  description = "ARN (not the value) of the Secrets Manager secret the receipt Lambda reads."
+  value       = aws_secretsmanager_secret.receipt_callback.arn
+}

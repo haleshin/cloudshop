@@ -131,6 +131,16 @@ jobs:
             echo "::endgroup::"
           done
 
+      # Offline unit tests: every provider is mocked and the Azure remote state is
+      # overridden, so no credentials are needed. Uses the init from the step above.
+      - name: terraform test
+        run: |
+          for stack in infra/azure infra/aws; do
+            echo "::group::$stack"
+            terraform -chdir="$stack" test
+            echo "::endgroup::"
+          done
+
       - name: tflint
         env:
           GITHUB_TOKEN: ${{ github.token }} # avoids GitHub's rate limit when --init downloads the rule sets
@@ -185,6 +195,10 @@ jobs:
       # ARN and bucket name are built from.
       TF_VAR_deploy_principal_id: ${{ vars.AZURE_GH_DEPLOY_PRINCIPAL }}
       TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}
+      # Azure stack: who may read the Key Vault secret (this plan identity, F5) and
+      # Ozan's read-only portal access to Cosmos and the vault.
+      TF_VAR_plan_principal_id: ${{ vars.AZURE_GH_PLAN_PRINCIPAL }}
+      TF_VAR_owner_principal_id: ${{ vars.AZURE_OWNER_PRINCIPAL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

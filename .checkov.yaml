@@ -9,14 +9,22 @@
 # every skip sits next to its resource as `#checkov:skip=<ID>:<reason>`:
 #   infra/aws/lambda.tf             8 (no VPC, DLQ, X-Ray, KMS, code signing,
 #                                      reserved concurrency; log group KMS and
-#                                      1-year retention): cost rules, no-op Lambda
+#                                      1-year retention): cost rules, no secret
+#                                      in the env
 #   infra/aws/storage.tf            4 (files bucket: no access log, replica, KMS,
 #                                      versioning)
+#   infra/aws/secrets.tf            2 (callback secret: AWS-managed key; no
+#                                      rotation, the value comes from infra/azure)
+#   infra/azure/cosmos.tf           4 (public network x2, no CMK; CKV_AZURE_140
+#                                      only reads the deprecated attribute)
+#   infra/azure/keyvault.tf         6 (vault: public network x2, no private
+#                                      endpoint, no purge protection x2; secret:
+#                                      no expiry date)
 #   backend/Dockerfile              1 (CKV_DOCKER_2: Container Apps probes /health)
 #   infra/bootstrap/azure/main.tf   6 (state storage: LRS, public endpoint, no queues,
 #                                      no CMK, no private endpoint, no read logging)
 #   infra/bootstrap/aws/main.tf     4 (state bucket: no replica, events, access log, KMS)
-# Expected result: 0 failed, 23 skipped.
+# Expected result: 0 failed, 35 skipped.
 
 # The whole repo, once (one directory gives one result block per framework).
 directory:
