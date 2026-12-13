@@ -91,7 +91,10 @@ Backend (`backend/`):
 - Sign-in: `APP_ENTRA_TENANT_ID` and `APP_ENTRA_API_CLIENT_ID` (set by `infra/azure/api.tf`). Without both (laptop, tests) every bearer token gets 401; with only one the app fails at startup. Startup never calls Entra: the signing keys load on the first token.
 
 Lambda (`functions/receipt/`):
-- `cd functions/receipt && ./mvnw verify`: compile, run the tests, build the shaded jar `target/receipt.jar` (handler `io.github.haleshin.cloudshop.receipt.ReceiptHandler::handleRequest`). The jar is reproducible: the same sources give the same SHA-256.
+- `cd functions/receipt && ./mvnw verify`: compile, run the tests, build the shaded jar `target/receipt.jar` (handler `io.github.haleshin.cloudshop.receipt.ReceiptHandler::handleRequest`, about 17.5 MB). The jar is reproducible: the same sources give the same SHA-256 (`./mvnw clean verify` twice, then `sha256sum target/receipt.jar`).
+- What it does: for each `orders/<UUID>.json` it writes `receipts/<id>.pdf` (PDFBox, Helvetica) and POSTs the HMAC-signed callback to `$API_BASE_URL/internal/orders/<id>/receipt-ready`. The secret comes from Secrets Manager (`RECEIPT_CALLBACK_SECRET_ARN`) and is cached per container. Any other key: `skipped key=…`. An empty event (`{}`) answers `{"status":"ok",…}` with no AWS calls and no env vars.
+- One log line per order, read by the deploy's smoke test: `callback=<status> order=<id> receipt=receipts/<id>.pdf`, or `callback=error order=<id> receipt=… cause=<class>`. 2xx done; 4xx logged as an error, not retried; 5xx or a timeout (20 s) throws, so S3's async invoke retries.
+- `./mvnw dependency:tree`: AWS SDK 2.60.4 (the backend's BOM) with only `url-connection-client`; no Apache or Netty client may appear.
 
 Frontend (`frontend/`, Node 24, Angular 22.3):
 - `cd frontend && npm ci`: install exactly what `package-lock.json` says.

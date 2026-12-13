@@ -39,7 +39,7 @@ Added during planning:
 - **Two Security filter chains**: `/internal/**` has no resource server at all (permitAll, stateless, CSRF off), so even a stray `Authorization` header can't trigger a bearer 401 there. The HMAC check alone answers. The main chain covers everything else.
 - **Checkout order** (changed in Slice 4): create the Cosmos order (`RECEIPT_PENDING`), then put `orders/<id>.json`. If the put fails, the order is kept as `FAILED`, the cart stays as it was, and the answer is 502. On success, clear the cart and answer 201.
 - **Cart and order API, as built in Slice 4** (Ozan's Slice 4 spec replaced the earlier per-item design): one whole-cart `PUT /api/cart`, lines `{productId, title, price, quantity, lineTotal}`, an unknown product and an empty checkout are 400, the order JSON carries `customerName`, the order list gives `itemCount` (the sum of the quantities) for the last 20.
-- **The Lambda logs every callback result**: `callback=<HTTP status> order=<uuid>`, or `callback=error order=<uuid> cause=<class>` on a timeout or I/O error.
+- **The Lambda logs every callback result**: `callback=<HTTP status> order=<uuid> receipt=receipts/<uuid>.pdf`, or `callback=error order=<uuid> receipt=… cause=<class>` on a timeout or I/O error (the receipt key added in Slice 5; the smoke test's `order=$uuid` and `callback=404 order=$uuid` still match).
 - **The laptop and tests follow the Step 3 pattern**: no cloud config, no cloud beans. Without `APP_COSMOS_ENDPOINT`, the cart and order routes don't exist (404). Products, `/api/me` and sign-in work locally.
 - **The probe object** `orders/federation-probe.json` is left to expire (90-day lifecycle). The Lambda ignores it, because its key isn't a UUID.
 - **The federated `StsClient` bean is removed** (only the probe used it). The swap client stays.
@@ -367,26 +367,27 @@ No token or a bad one → 401; a valid token without the scope → 403 `insuffic
 
 ## Slice 5: Receipt Lambda (`functions/receipt/`)
 
-- [ ] `pom.xml`:
+- [x] `pom.xml`:
   - the AWS BOM, `s3` + `secretsmanager` + `url-connection-client` (the exclusions from "Versions");
   - `pdfbox` 3.0.8, Jackson 3 3.1.8;
   - shade: `ServicesResourceTransformer` (the SDK finds its HTTP client with ServiceLoader), and exclude `module-info.class`;
-  - the jar stays reproducible: build twice, same SHA-256.
-- [ ] Classes:
+  - the jar stays reproducible: build twice, same SHA-256. **Recorded**: two `clean verify` runs gave `a308a9e5…cd54`; the jar is 17,526,474 bytes (17.5 MB, Lambda's direct-upload limit is 50 MB). It holds only `UrlConnectionSdkHttpService`, and no `org/apache/http`, `org/apache/hc` or `io/netty` classes.
+- [x] Classes:
   - `OrderKey`: `^orders/([0-9a-f]{8}-…-[0-9a-f]{12})\.json$`; any other key is skipped with a log line.
   - The `Order` record: the order JSON in "Contracts" (`orderId, userId, customerName, createdAt, currency, items[{productId,title,price,quantity,lineTotal}], total`); the PDF shows `customerName`.
-  - `ReceiptPdf`: PDFBox, Helvetica, the WinAnsi fallback (F7).
-  - `CallbackSecret`: Secrets Manager, fetched on first use and cached.
-  - `ReceiptCallback`: JDK HttpClient, signed. 2xx is done; 4xx is not retried; 5xx or a timeout throws, so Lambda retries. Every result is logged as `callback=<status> order=<uuid>`, or `callback=error order=<uuid> cause=<class>`. The deploy's synthetic order relies on `callback=404`.
-  - `ReceiptHandler`: the wiring; the `{}` event still answers `{"status":"ok"}`.
-- [ ] Tests:
+  - `ReceiptPdf`: PDFBox, Helvetica, the WinAnsi fallback (F7): Turkish `ş ğ ı İ` (and capitals) lose their marks, anything else the font can't encode becomes `?`. PDFBox scans system fonts when it builds a standard-14 font and caches the result in `~/.pdfbox.cache`; on Lambda the home directory is read-only, and PDFBox 3.0.8 then falls back to `java.io.tmpdir` by itself (`FileSystemFontProvider.getDiskCacheFile`), so nothing is configured.
+  - `SecretsManagerSecret` (behind `SecretSource`): Secrets Manager, fetched on first use and cached. `ReceiptStore` / `S3ReceiptStore` for S3.
+  - `HttpReceiptCallback` (behind `ReceiptCallback`): JDK HttpClient (HTTP/1.1, 20 s), signed over the exact bytes it sends. 2xx is done; 4xx is logged as an error and not retried; 5xx or a timeout throws, so Lambda retries. Every result is logged as `callback=<status> order=<uuid> receipt=receipts/<uuid>.pdf`, or `callback=error order=<uuid> receipt=… cause=<class>`. The deploy's synthetic order relies on `callback=404`.
+  - `ReceiptHandler`: the wiring; the AWS clients are built on the first real order, so the `{}` event answers `{"status":"ok","processed":"0","skipped":"0"}` without AWS. It reads `RECEIPT_CALLBACK_SECRET_ARN` (the name Slice 2 set in `lambda.tf`).
+- [x] Tests (36):
   - key filter: the probe key, `receipts/…`, nested keys and non-UUID keys are skipped;
   - the PDF's text (PDFTextStripper) has the order id, the lines and the total; a non-WinAnsi title works;
   - the shared HMAC vector;
   - callback headers and body against a JDK `HttpServer`, and the exact log line for 204, 404 (no throw), 500 (throws) and a timeout;
   - the handler with fakes: S3 get → put `receipts/<id>.pdf` (`application/pdf`) → callback;
-  - an empty event is ok.
-- [ ] CLAUDE.md → Commands: update the Lambda's description.
+  - an empty event is ok;
+  - `S3ReceiptStore` puts with `Content-Type: application/pdf` (a JDK `Proxy` stands in for `S3Client`).
+- [x] CLAUDE.md → Commands: update the Lambda's description.
 
 ## Slice 6: Frontend (`frontend/`)
 
@@ -439,7 +440,16 @@ No token or a bad one → 401; a valid token without the scope → 403 `insuffic
   - the Lambda `{}` invoke stays.
 - [ ] "Smoke test - synthetic order" (F3), after the AWS apply and the API smoke tests (so the API is warm):
   - record the start time (ms); `uuid=$(cat /proc/sys/kernel/random/uuid)`;
-  - `aws s3api put-object` `orders/$uuid.json` into `files_bucket`: a valid order with the fake userId `00000000-0000-0000-0000-000000000000`, one line, `application/json`;
+  - `aws s3api put-object` `orders/$uuid.json` into `files_bucket`, `application/json`: an order with exactly the shape the API writes (the order JSON in "Contracts", `OrderFile` in the backend), built with `jq -n`, one line, the fake userId `00000000-0000-0000-0000-000000000000`:
+
+    ```json
+    {"orderId":"<uuid>","userId":"00000000-0000-0000-0000-000000000000","customerName":"Deploy smoke test",
+     "createdAt":"<now, uuuu-MM-ddTHH:mm:ss.SSSZ: date -u +%Y-%m-%dT%H:%M:%S.%3NZ>","currency":"USD",
+     "items":[{"productId":1,"title":"Smoke test item","price":1.00,"quantity":1,"lineTotal":1.00}],
+     "total":1.00}
+    ```
+
+    The same field names and order as the API's (`customerName`, `price`; no `unitPrice`), and money as JSON numbers, so the Lambda parses it exactly as it parses a real checkout (checked: `jq -n … -c` prints these keys in this order);
   - then up to 18 × 10 s of `aws logs filter-log-events` on the Lambda's log group for `"order=$uuid"`;
   - pass on `callback=404 order=$uuid`. Fail at once on `callback=401` ("the callback secret differs between Azure and AWS") or any other status, and fail after 3 min with no line;
   - it leaves `orders/<uuid>.json` and `receipts/<uuid>.pdf` behind; both expire after 90 days.
@@ -476,4 +486,5 @@ Add here anything noticed during Step 4 that belongs to a later slice or step.
 
 - Step 5: after `terraform destroy` the vault stays soft-deleted for 7 days (no purge, F2). The Secrets Manager secret is deleted at once (`recovery_window_in_days = 0`).
 - Dependabot (from Step 2): cover both Maven BOMs, the reactor-bom override and npm.
+- Optional (Step 5 or later): the Lambda prints SLF4J's 3-line "no binding, defaulting to NOP" warning on each cold start (the AWS SDK and commons-logging 1.4 both use `slf4j-api`). Harmless; adding `slf4j-nop` would silence it, but it is a new dependency (ask first).
 - Optional (Step 5 or later): azure-cosmos brings Netty's native libraries for every OS (the API jar is 79 MB). Excluding the non-Linux classifiers would shrink the image, but is untested with Cosmos; not worth it for the course.
