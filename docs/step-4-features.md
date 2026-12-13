@@ -518,7 +518,7 @@ No token or a bad one → 401; a valid token without the scope → 403 `insuffic
   - the Lambda log line `callback=204 order=<id>`;
   - CloudTrail `AssumeRoleWithWebIdentity`;
   - the events in GA4 DebugView / Realtime.
-- [ ] Open a no-op PR. The plan comment should show Azure "1 to change" (the image tag only) and AWS "No changes", with no warning.
+- [x] Open a no-op PR. The plan comment should show Azure "1 to change" (the image tag only) and AWS "No changes", with no warning.
 
 ## Verification (per slice, nothing touches the cloud)
 
