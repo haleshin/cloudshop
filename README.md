@@ -319,8 +319,4 @@ Some things stay soft-deleted for a while and keep their names reserved:
 
 ## Demo video
 
-TODO: link (≤ 10 minutes).
-
-## Contribution
-
-Ozan
+https://www.youtube.com/watch?v=6wuevFLmySA
