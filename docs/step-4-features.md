@@ -37,7 +37,8 @@ Added during planning:
 - **The API checks the callback's signature before anything else.** So a 404 means the signature was accepted: the deploy's synthetic order relies on that (F3).
 - **The callback's 401** is `{"status":"error","error":"InvalidSignature","message":"missing, stale or invalid X-Cloudshop-Signature"}`, with no `WWW-Authenticate` header.
 - **Two Security filter chains**: `/internal/**` has no resource server at all (permitAll, stateless, CSRF off), so even a stray `Authorization` header can't trigger a bearer 401 there. The HMAC check alone answers. The main chain covers everything else.
-- **Checkout order**: create the Cosmos order (`PENDING_RECEIPT`), then put `orders/<id>.json`. If the put fails, delete the order and answer 502, leaving the cart as it was. On success, clear the cart and answer 201.
+- **Checkout order** (changed in Slice 4): create the Cosmos order (`RECEIPT_PENDING`), then put `orders/<id>.json`. If the put fails, the order is kept as `FAILED`, the cart stays as it was, and the answer is 502. On success, clear the cart and answer 201.
+- **Cart and order API, as built in Slice 4** (Ozan's Slice 4 spec replaced the earlier per-item design): one whole-cart `PUT /api/cart`, lines `{productId, title, price, quantity, lineTotal}`, an unknown product and an empty checkout are 400, the order JSON carries `customerName`, the order list gives `itemCount` (the sum of the quantities) for the last 20.
 - **The Lambda logs every callback result**: `callback=<HTTP status> order=<uuid>`, or `callback=error order=<uuid> cause=<class>` on a timeout or I/O error.
 - **The laptop and tests follow the Step 3 pattern**: no cloud config, no cloud beans. Without `APP_COSMOS_ENDPOINT`, the cart and order routes don't exist (404). Products, `/api/me` and sign-in work locally.
 - **The probe object** `orders/federation-probe.json` is left to expire (90-day lifecycle). The Lambda ignores it, because its key isn't a UUID.
@@ -59,7 +60,7 @@ Added during planning:
 
 | # | Finding | Handling |
 |---|---|---|
-| F1 | **azure-cosmos brings Netty back.** azure-cosmos 4.83.0 depends on `azure-core-http-netty` (1.17.0 in BOM 1.3.10), built against **reactor-netty-http 1.3.7, reactor-core 3.8.7 and Netty 4.2.19**. Spring Boot 4.2.0 manages **reactor-bom 2026.0.0 (reactor-netty 1.4.0, reactor-core 3.9.0) and Netty 4.2.20**, so by default Maven would give Cosmos reactor-netty 1.4.0, a minor version Azure has never tested. Even the newest `azure-core-http-netty` (1.18.0, 4 Dec 2026) still uses 1.3.x. Step 3's "no Netty in the API" can't hold with azure-cosmos. | `<reactor-bom.version>2025.0.7</reactor-bom.version>` in `backend/pom.xml`: exactly Azure's reactor-core 3.8.7 and reactor-netty 1.3.7 ("the BOM's tested set wins", as in Step 3). Netty stays on Boot's 4.2.20 (a patch above 4.2.19). Jackson 2 stays on Boot's 2.21.8 (Azure wants 2.18.11; azure-core has run on 2.21.8 since Step 3). The API is MVC, so Spring itself barely uses Reactor. The slice records `dependency:tree`. The image grows by the Netty jars. |
+| F1 | **azure-cosmos brings Netty back.** azure-cosmos 4.83.0 depends on `azure-core-http-netty` (1.17.0 in BOM 1.3.10), built against **reactor-netty-http 1.3.7, reactor-core 3.8.7 and Netty 4.2.19**. Spring Boot 4.2.0 manages **reactor-bom 2026.0.0 (reactor-netty 1.4.0, reactor-core 3.9.0) and Netty 4.2.20**, so by default Maven would give Cosmos reactor-netty 1.4.0, a minor version Azure has never tested. Even the newest `azure-core-http-netty` (1.18.0, 4 Dec 2026) still uses 1.3.x. Step 3's "no Netty in the API" can't hold with azure-cosmos. | `<reactor-bom.version>2025.0.7</reactor-bom.version>` in `backend/pom.xml`: exactly Azure's reactor-core 3.8.7 and reactor-netty 1.3.7 ("the BOM's tested set wins", as in Step 3). Netty stays on Boot's 4.2.20 (a patch above 4.2.19). Jackson 2 stays on Boot's 2.21.8 (Azure wants 2.18.11; azure-core has run on 2.21.8 since Step 3). The API is MVC, so Spring itself barely uses Reactor. The image grows by the Netty jars. **Recorded in Slice 4** (`dependency:tree`): `azure-cosmos 4.83.0 → azure-core-http-netty 1.17.0 → netty-* 4.2.20.Final` (including native epoll/kqueue/QUIC and `netty-tcnative-boringssl-static 2.0.85.Final` for every OS) and `reactor-netty-http/-core 1.3.7`; `azure-core 1.61.0 → reactor-core 3.8.7`; Jackson 2 2.21.8 with jsr310. The jar went to 79 MB. azure-core keeps every `HttpClientProvider` it finds and uses the first, so `AzureConfig` pins the credential to `JdkHttpClientBuilder` explicitly. |
 | F2 | **Key Vault on `terraform destroy`.** azurerm purges a deleted vault by default, which needs `deletedVaults/purge` at subscription scope. The deploy identity doesn't have that, so Step 5's destroy would fail. | `features { key_vault { purge_soft_delete_on_destroy = false } }`, `soft_delete_retention_days = 7`, no purge protection (inline checkov skip). On create, the provider's soft-deleted-vault check gets a 403 and treats it as "none" (checked in the 4.81.0 source), so the create works. |
 | F3 | **Without the probe, the pipeline no longer proves the federation.** The probe was the only pipeline check of MI → STS → S3. | **Synthetic order**: after the AWS apply, the deploy job puts a valid `orders/<new uuid>.json` with the fixed fake `userId` `00000000-0000-0000-0000-000000000000`. It waits up to 3 min (18 × 10 s) for the Lambda log line `callback=404 order=<uuid>`. That line proves S3 → Lambda, the Lambda's S3 read and write, its Secrets Manager read, that AWS can reach the API, and **an accepted HMAC** (the signature is checked before the lookup). `callback=401` fails at once (the two clouds' secrets differ), and so does no line within 3 min. The other new smoke tests stay as well. The API side of the federation (MI → STS → S3 put) is proven only by a real checkout, by hand. |
 | F4 | The secret's refresh finds the vault from its URL (`KeyVaultIDFromBaseUrl`). On a cache miss it **lists every vault in the subscription**, which our RG-scoped identities can't do. | Refreshing `azurerm_key_vault` fills that cache (`AddToCache`), and the secret depends on the vault, so the vault is always refreshed first. Residual risk: if a plan ever fails with `AuthorizationFailed` on `Microsoft.KeyVault/vaults/read` at subscription scope, that is a bootstrap change. Stop and tell Ozan. |
@@ -67,7 +68,7 @@ Added during planning:
 | F6 | A presigned URL dies when the credentials that signed it expire. The SDK prefetches new credentials only 5 min before expiry, and blocks at 1 min, so a "5-minute" link could die after 1 minute. | `staleTime(6 min)` and `prefetchTime(10 min)` on `StsAssumeRoleWithWebIdentityCredentialsProvider`. Credentials that sign a URL then always have more than 6 minutes left. |
 | F7 | PDFBox's standard 14 fonts (Helvetica) only encode WinAnsi. A product title with other characters throws `IllegalArgumentException`. | The Lambda replaces any character the font can't encode with `?`. A unit test covers it. |
 | F8 | Spring's `RestClient` picks Apache HttpClient 5 (on the classpath through the AWS SDK), or Reactor Netty now. | The DummyJSON client sets `JdkClientHttpRequestFactory` explicitly. |
-| F9 | The Cosmos SDK calls the account when the client is built. Data Contributor can't create databases or containers. | **No `CosmosClient` bean and no `@Lazy`**: `CosmosClient` may be final, so it can't be proxied, and any singleton bean would be built at startup. A `cosmos/CosmosContainers` component holds a memoized supplier (Spring's `SingletonSupplier`) that builds the client on first use, and closes it on shutdown if it exists. Repositories take `CosmosContainers` and call `carts()` / `orders()` per request. Startup makes no cloud call, and `/health` is UP at once. The code never calls `createIfNotExists`; Terraform creates everything. Gateway mode (HTTPS 443 only). |
+| F9 | The Cosmos SDK calls the account when the client is built. Data Contributor can't create databases or containers. | **No `CosmosClient` bean and no `@Lazy`**: `CosmosClient` may be final, so it can't be proxied, and any singleton bean would be built at startup. A `cosmos/CosmosContainers` bean holds a small hand-written lazy holder (a `volatile` field and a double-checked lock instead of `SingletonSupplier`, so `isClientBuilt()` can tell a test whether it was built) that builds the client on first use, and closes it on shutdown if it exists. Repositories take `CosmosContainers` and call `carts()` / `orders()` per request. Startup makes no cloud call, and `/health` is UP at once. The code never calls `createIfNotExists`; Terraform creates everything. Gateway mode (HTTPS 443 only). |
 | F10 | Cosmos free tier: only one free-tier account per subscription, and it can only be set at creation. | Ozan checks by hand before the first deploy. `capacity.total_throughput_limit = 1000` caps the account at the free amount, so it can never bill RU/s. |
 | F11 | Creating a Cosmos account takes 5–15 min, plus the 180 s sleep. | `deploy.yml` timeout goes from 30 to 45 min. |
 | F12 | checkov 3.4.14 may test CKV_AZURE_140 against the deprecated `local_authentication_disabled`. We use `local_authentication_enabled = false`. | If it fails, an inline skip whose reason says exactly that. Skips only for checks that actually fire, each next to its resource with a reason. |
@@ -160,10 +161,10 @@ Cost:
 | `APP_ENTRA_TENANT_ID` | `app.entra.tenant-id` | tenant ID |
 | `APP_ENTRA_API_CLIENT_ID` | `app.entra.api-client-id` | client ID of `cloudshop-api` (= `aud` of its v2 tokens) |
 | `APP_COSMOS_ENDPOINT` | `app.cosmos.endpoint` | the account endpoint (`app.cosmos.database: cloudshop` in `application.yaml`) |
-| `APP_RECEIPT_CALLBACK_SECRET` | `app.receipt.callback-secret` | secretRef `receipt-callback-secret` (Key Vault) |
+| `APP_RECEIPT_CALLBACK_SECRET` | `app.receipt.callback-secret` | secretRef `receipt-callback-secret` (Key Vault). Empty: every callback gets 401 (no startup failure) |
 | unchanged | | `APP_CORS_ALLOWED_ORIGINS`, `AZURE_CLIENT_ID`, `APP_AWS_ROLE_ARN`, `APP_AWS_BUCKET`, `APP_AWS_TOKEN_AUDIENCE` |
 
-Fixed in `application.yaml`: `app.products.base-url: https://dummyjson.com`, `app.products.connect-timeout: 2s`, `app.products.read-timeout: 5s` (the limit, 12, is in the code), `app.receipt.link-minutes: 5`, `app.receipt.max-skew-seconds: 300`.
+Fixed in `application.yaml`: `app.products.base-url: https://dummyjson.com`, `app.products.connect-timeout: 2s`, `app.products.read-timeout: 5s`, `app.cosmos.database: cloudshop`. Constants in the code: 12 products, the 5-minute link (`OrderService.LINK_VALIDITY`), the ±300 s window (`CallbackSignature.MAX_SKEW`), 1–10 per line, 20 lines, 20 orders listed.
 
 **Lambda env vars**: `API_BASE_URL` (existing), `RECEIPT_CALLBACK_SECRET_ARN` (new).
 
@@ -183,13 +184,12 @@ Fixed in `application.yaml`: `app.products.base-url: https://dummyjson.com`, `ap
 | `GET /health` | public | unchanged |
 | `GET /api/products` | public | `[{id,title,price,thumbnail}]`: 12 items from DummyJSON (`?limit=12&select=title,price,thumbnail`), cached 1 h. A stale copy is kept if a fetch fails; 502 `CatalogUnavailable` if there is none |
 | `GET /api/me` | token | `{"userId":"<oid>","name":"<name, else preferred_username>"}` |
-| `GET /api/cart` | token | `{items:[{productId,title,unitPrice,quantity,lineTotal}],total,currency:"USD"}`, priced from the catalog |
-| `PUT /api/cart/items/{productId}` | token | body `{"quantity":1..10}` → the cart. Unknown product → 404 |
-| `DELETE /api/cart/items/{productId}` | token | → the cart |
-| `POST /api/orders` | token | checkout → 201 with the order. Empty cart → 409 |
-| `GET /api/orders` | token | the user's orders, newest first (single-partition query): `[{id,status,createdAt,total,receiptReady}]`, `status` = `PENDING_RECEIPT` \| `RECEIPT_READY` |
-| `GET /api/orders/{id}/receipt` | token | 200 `{url,expiresAt}` (5-min presigned GET, `attachment; filename=receipt-<id>.pdf`); 409 `ReceiptNotReady`; another user's order → 404 (point read with the caller's oid) |
-| `POST /internal/orders/{id}/receipt-ready` | HMAC only (own filter chain, no bearer) | the signature first: 401 `InvalidSignature` (missing, stale beyond ±300 s, or wrong; no `WWW-Authenticate`). Then 400 for a bad body or a key other than `receipts/<id>.pdf`, 404 for an unknown order, 204 (idempotent) |
+| `GET /api/cart` | token | `{items:[{productId,title,price,quantity,lineTotal}],total}`, priced from the catalog (a line whose product left the catalog is dropped). No cart yet → empty, total 0 |
+| `PUT /api/cart` | token | body `{items:[{productId,quantity}]}` replaces the whole cart (`[]` empties it) → the priced cart. 400 for a quantity outside 1–10, more than 20 lines, a product twice, or a product not in the catalog (`InvalidQuantity`, `InvalidCart`, `UnknownProduct`). Any price the browser sends is ignored |
+| `POST /api/orders` | token | checkout → 201 with the order `{id,customerName,createdAt,currency,items,total,status}`. Empty cart → 400 `EmptyCart`. S3 upload failed → 502 `OrderUploadFailed` (the order is kept as `FAILED`, the cart stays) |
+| `GET /api/orders` | token | the user's last 20, newest first (single-partition query): `[{id,createdAt,total,status,itemCount}]`, `status` = `RECEIPT_PENDING` \| `RECEIPT_READY` \| `FAILED` |
+| `GET /api/orders/{id}/receipt` | token | 200 `{url,expiresAt}` (5-min presigned GET, `attachment; filename="receipt-<id>.pdf"`); 409 `ReceiptNotReady`; another user's order → 404 (point read with the caller's oid) |
+| `POST /internal/orders/{id}/receipt-ready` | HMAC only (own filter chain, no bearer) | the signature first: 401 `InvalidSignature` (missing, stale beyond ±300 s, or wrong; also when no secret is configured; no `WWW-Authenticate`). Then 400 `BadCallback` for a bad body, a non-UUID id, or a key other than `receipts/<id>.pdf`, 404 for an unknown order, 204 (idempotent: already ready → no write) |
 | anything else | | denied |
 
 "Token" means a valid v2 access token:
@@ -201,11 +201,11 @@ Fixed in `application.yaml`: `app.products.base-url: https://dummyjson.com`, `ap
 No token or a bad one → 401; a valid token without the scope → 403 `insufficient_scope`. Anything not listed → 401 (403 with a token). Sessions are stateless, and CSRF is off (bearer tokens only). Spring Security 7 also serves `/.well-known/oauth-protected-resource` (RFC 9728, linked from every 401; it can't be switched off): it names the tenant's issuer and the scope, and says tokens are not certificate-bound. CORS goes through Spring Security for `/health` and `/api/**`: methods GET, PUT, POST, DELETE; headers Authorization and Content-Type.
 
 **Contracts:**
-- **Order JSON** (`orders/<uuid>.json`): `{"orderId","userId","createdAt","currency":"USD","items":[{"productId","title","unitPrice","quantity","lineTotal"}],"total"}`. Money is JSON numbers, read as BigDecimal on both sides.
+- **Order JSON** (`orders/<uuid>.json`): `{"orderId","userId","customerName","createdAt","currency":"USD","items":[{"productId","title","price","quantity","lineTotal"}],"total"}`, in that order. Money is JSON numbers, read as BigDecimal on both sides. `createdAt` is `uuuu-MM-ddTHH:mm:ss.SSSZ` (always 3 fraction digits, so text order = time order). `customerName` is the token's `name` (else `preferred_username`, else `""`).
 - **Signature**: `X-Cloudshop-Timestamp: <unix seconds>` and `X-Cloudshop-Signature: sha256=<lowercase hex of HMAC-SHA256(secret, "<timestamp>.<raw body>")>`. Compared in constant time, and checked before the body is parsed.
 - **Cosmos documents**:
   - cart: `{id:<oid>, userId:<oid>, items:[{productId,quantity}], updatedAt}`;
-  - order: the order JSON plus `id`, `status` (`PENDING_RECEIPT` | `RECEIPT_READY`), `receiptKey`, `receiptReadyAt`.
+  - order: `{id, userId, customerName, createdAt, currency, items, total, status, receiptKey, receiptReadyAt}`, `status` = `RECEIPT_PENDING` | `RECEIPT_READY` | `FAILED`.
 
 ## How values flow
 
@@ -340,39 +340,30 @@ No token or a bad one → 401; a valid token without the scope → 403 `insuffic
 
 ## Slice 4: Backend, cart, orders and receipts (`backend/`)
 
-- [ ] `pom.xml`:
-  - `azure-cosmos` (from the BOM);
-  - `<reactor-bom.version>2025.0.7</reactor-bom.version>` (F1);
-  - keep the azure-identity Netty exclusion, with a comment that azure-cosmos brings Netty anyway;
-  - record `dependency:tree`.
-- [ ] `cosmos/CosmosProperties` and `cosmos/ConditionalOnCosmos` (endpoint set and not blank).
-- [ ] `cosmos/CosmosContainers` (F9): a `SingletonSupplier<CosmosClient>`, built on the first `carts()`/`orders()` call, in gateway mode, with the shared `TokenCredential`. `@PreDestroy` closes the client only if it was built. No `CosmosClient` bean, no `@Lazy`.
-- [ ] Cart:
-  - `cart/CartRepository` (interface) + `CosmosCartRepository` (takes `CosmosContainers`);
-  - `cart/CartService`: prices from the catalog, 1–10 per item, at most 20 lines;
-  - `cart/CartController`: `GET /api/cart`, `PUT` / `DELETE /api/cart/items/{productId}`.
-- [ ] Orders:
-  - `orders/OrderRepository` + `CosmosOrderRepository`;
-  - `orders/OrderService`: checkout (the order as decided), the list summary, the receipt link;
-  - `orders/OrderController`: `POST` / `GET /api/orders`, `GET /api/orders/{id}/receipt`;
-  - status names `PENDING_RECEIPT` / `RECEIPT_READY`.
-- [ ] Receipts:
-  - `receipts/ReceiptProperties`;
-  - `receipts/CallbackSignature`: HMAC verify, constant time, the skew window, an injected `Clock`;
-  - `receipts/ReceiptCallbackController`: raw body `byte[]`; verifies the signature before anything else;
-  - startup fails if Cosmos is set but the secret is blank.
-- [ ] `files/S3FileStore`: `presignReceipt(key, Duration)`.
-- [ ] Tests (no cloud):
-  - cart pricing ignores any price the client sends;
-  - checkout writes the order and the S3 JSON (key, body), clears the cart, and rolls back when S3 fails;
-  - `GET /api/orders` returns exactly `id,status,createdAt,total,receiptReady`;
-  - receipt 409, then 200 with the URL; 404 for another user's order;
-  - signature: the shared vector, a wrong signature, a stale one, missing headers;
-  - the callback is idempotent;
-  - the signature is checked before the lookup: unknown order + bad signature → 401, not 404.
-- [ ] Test, `/internal/**` without a bearer token: with the full security chain (not mocked), an unsigned callback reaches the controller. The 401 has the `InvalidSignature` body and **no** `WWW-Authenticate` header. A stray `Authorization: Bearer junk` gets the same answer.
-- [ ] Test, Cosmos stays lazy: `@SpringBootTest` with `app.cosmos.endpoint=https://cosmos.invalid:443/` (plus a dummy secret and client ID). The context starts, `/health` is UP, and `CosmosContainers` reports that no client was built (no network call).
-- [ ] CLAUDE.md → Commands: the new env vars.
+- [x] `pom.xml`: `azure-cosmos` (from the BOM) and `<reactor-bom.version>2025.0.7</reactor-bom.version>` (F1). The azure-identity Netty exclusion stays, with a new comment. `dependency:tree` recorded in F1: Netty 4.2.20.Final, reactor-netty 1.3.7, reactor-core 3.8.7.
+- [x] `azure/AzureConfig`: the credential is pinned to the JDK HttpClient (`JdkHttpClientBuilder`), because azure-core now sees two providers and would use whichever it finds first.
+- [x] Shared: `ClockConfig` (a `Clock` bean, pinned in tests with `@TestBean`); `web/ApiException` + `web/ApiErrorHandler` (`{status:"error",error,message}`, unreadable JSON → 400 `BadRequest`).
+- [x] `cosmos/`:
+  - `CosmosProperties` (`endpoint`, `database`) and `ConditionalOnCosmos`;
+  - `CosmosConfig`: startup fails naming `AZURE_CLIENT_ID` if there is no credential; gateway mode;
+  - `CosmosContainers` (F9): built on the first `carts()`/`orders()`, `isClientBuilt()`, closed on shutdown only if built;
+  - `Timestamps`: fixed-width ISO-8601.
+- [x] `cart/`: `CartLine`, `CartDocument`, `CartRepository` + `CosmosCartRepository` (point read, upsert), `PricedCart`, `CartService` (1–10, ≤ 20 lines, no duplicates, catalog only), `CartController` (`GET`/`PUT /api/cart`).
+- [x] `orders/`: `OrderStatus`, `OrderLine`, `OrderDocument`, `OrderFile` (the S3 contract), `OrderViews` (`Order`, `Summary`), `OrderRepository` + `CosmosOrderRepository` (point read, upsert, `TOP 20 … ORDER BY c.createdAt DESC` in the user's partition), `OrderService`, `OrderController`.
+- [x] `files/S3FileStore.presignGet(key, duration, filename)` → `PresignedLink(url, expiresAt)`.
+- [x] `receipts/`: `ReceiptProperties` (its `toString` hides the secret), `CallbackSignature` (always a bean), `ReceiptCallbackController` (raw `byte[]` body, signature first). No startup failure without a secret: every callback is 401.
+- [x] Tests (115 in all, 61 new, none calls Azure, AWS or DummyJSON):
+  - `CosmosEnabledTestBase`: the full app and chains with Cosmos on (`cosmos.invalid`), repositories, S3 and the catalog mocked, the clock at 1700000000;
+  - `CartControllerTest`: pricing from the catalog (a sent price is ignored), 0/−1/11, 10 allowed, 21 lines, unknown product, duplicates, malformed bodies, an empty cart;
+  - `OrderControllerTest`: the checkout (the S3 key and the order file's exact fields, the cart cleared), upload failure → `FAILED` + 502 with the cart kept, an empty cart → 400, the list's 5 fields, receipt 200 / 409 / 404 for another user's order;
+  - `CallbackSignatureTest`: the shared vector, changed body/signature/timestamp, ±300 s accepted, ±301 s refused, malformed signatures and timestamps, no secret;
+  - `ReceiptCallbackControllerTest`: the vector → 204 + `RECEIPT_READY`; a wrong signature → 401 with no lookup (on an unknown order too); old timestamp; missing headers; `Bearer junk` → the same 401 with no `WWW-Authenticate`; unknown order → 404; a second callback → 204 with no write; a wrong `receiptKey`, a malformed body, a non-UUID id → 400. `ReceiptCallbackWithoutSecretTest`: the vector → 401;
+  - `CosmosLazyTest` (cloud settings, nothing mocked, `.invalid` hosts): starts, `/health` UP, an unsigned callback → 401, `isClientBuilt()` false. `CosmosConfigTest`: no endpoint → no beans; no `AZURE_CLIENT_ID` → the startup error names it;
+  - `CosmosDocumentsTest`: cart and order through the Cosmos SDK's own serializer (its Jackson 2 mapper), exactly our fields stored, `_rid`/`_etag`/`_ts` ignored on read; timestamps sort as text;
+  - `S3FileStoreTest`: a real presigner with dummy credentials gives `X-Amz-Expires=300` and the attachment filename;
+  - `CloudshopApplicationTests`: no Cosmos, cart, order or callback beans without config.
+- [x] `docker build`, then `docker run` with no env vars: `/health` UP, `/api/cart` and `POST /api/orders` 401, an unsigned callback 404 (no Cosmos, no controller), 12 products.
+- [x] CLAUDE.md → Commands: the routes, `APP_COSMOS_ENDPOINT`, `APP_RECEIPT_CALLBACK_SECRET`, `dependency:tree`.
 
 ## Slice 5: Receipt Lambda (`functions/receipt/`)
 
@@ -383,7 +374,7 @@ No token or a bad one → 401; a valid token without the scope → 403 `insuffic
   - the jar stays reproducible: build twice, same SHA-256.
 - [ ] Classes:
   - `OrderKey`: `^orders/([0-9a-f]{8}-…-[0-9a-f]{12})\.json$`; any other key is skipped with a log line.
-  - The `Order` record.
+  - The `Order` record: the order JSON in "Contracts" (`orderId, userId, customerName, createdAt, currency, items[{productId,title,price,quantity,lineTotal}], total`); the PDF shows `customerName`.
   - `ReceiptPdf`: PDFBox, Helvetica, the WinAnsi fallback (F7).
   - `CallbackSecret`: Secrets Manager, fetched on first use and cached.
   - `ReceiptCallback`: JDK HttpClient, signed. 2xx is done; 4xx is not retried; 5xx or a timeout throws, so Lambda retries. Every result is logged as `callback=<status> order=<uuid>`, or `callback=error order=<uuid> cause=<class>`. The deploy's synthetic order relies on `callback=404`.
@@ -413,10 +404,11 @@ No token or a bad one → 401; a valid token without the scope → 403 `insuffic
 - [ ] One page, no routes: no `provideRouter`, no `app.routes.ts` (`/redirect` stays the bridge in `main.ts`).
   - `app.ts`/`app.html`: a header with the title, sign in/out, and the API status line.
   - `products/product-grid.ts`: the grid with "Add to cart". Signed-out users are sent to sign in first.
-  - `cart/cart-sidebar.ts`: lines with +/−/remove through the per-item routes, the total, "Checkout", and the "My orders" list.
+  - `cart/cart-sidebar.ts`: lines with +/−/remove, each sending the whole cart with `PUT /api/cart` (the API has no per-item routes), the total, "Checkout", and the "My orders" list. Show the 400's `message` (e.g. at most 10 per product).
 - [ ] "My orders" in the sidebar:
   - loads `GET /api/orders` when signed in, and again after checkout;
-  - while any order is `PENDING_RECEIPT`, polls every 2 s. It stops when none is pending, or after 60 s, then shows "Receipt not ready yet, reload later";
+  - each row shows `createdAt`, `itemCount`, `total` and the status; `FAILED` reads "Order failed, no receipt";
+  - while any order is `RECEIPT_PENDING`, polls every 2 s. It stops when none is pending, or after 60 s, then shows "Receipt not ready yet, reload later";
   - a `RECEIPT_READY` order shows "Download receipt": `GET /api/orders/{id}/receipt`, then `download_receipt`, then `location.assign(url)`. That goes through an injectable location wrapper, so tests can check it; not `window.open`.
 - [ ] `shop-api.ts` (types and calls). `public/config.json`: the new shape, with empty values.
 - [ ] Tests (Vitest fake timers for the polling):
@@ -484,3 +476,4 @@ Add here anything noticed during Step 4 that belongs to a later slice or step.
 
 - Step 5: after `terraform destroy` the vault stays soft-deleted for 7 days (no purge, F2). The Secrets Manager secret is deleted at once (`recovery_window_in_days = 0`).
 - Dependabot (from Step 2): cover both Maven BOMs, the reactor-bom override and npm.
+- Optional (Step 5 or later): azure-cosmos brings Netty's native libraries for every OS (the API jar is 79 MB). Excluding the non-Linux classifiers would shrink the image, but is untested with Cosmos; not worth it for the course.

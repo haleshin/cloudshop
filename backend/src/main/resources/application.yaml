@@ -19,6 +19,15 @@ app:
     base-url: https://dummyjson.com
     connect-timeout: 2s
     read-timeout: 5s
+  cosmos:
+    # The account endpoint comes from APP_COSMOS_ENDPOINT. Without it (laptop, tests) the app has no
+    # Cosmos beans, and the cart, order and receipt-callback routes answer 404.
+    endpoint: ""
+    database: cloudshop
+  receipt:
+    # The HMAC key shared with the receipt Lambda, from APP_RECEIPT_CALLBACK_SECRET (a Key Vault
+    # reference in the Container App). Never put a value here. Empty: every callback gets 401.
+    callback-secret: ""
   azure:
     # Client ID of the user-assigned identity id-cloudshop-api. Set in the cloud by AZURE_CLIENT_ID.
     client-id: ${AZURE_CLIENT_ID:}

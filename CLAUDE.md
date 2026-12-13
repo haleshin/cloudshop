@@ -85,6 +85,9 @@ Backend (`backend/`):
 - AWS: without `APP_AWS_ROLE_ARN` the app has no AWS beans, and without `AZURE_CLIENT_ID` no Azure credential (laptop, tests). In the cloud it also needs `APP_AWS_BUCKET`, `APP_AWS_TOKEN_AUDIENCE` and `AZURE_CLIENT_ID`, or it fails at startup. Never name these `AWS_*` (see `docs/step-3-federation.md`).
 - `curl localhost:8080/api/products` → 12 products `[{id,title,price,thumbnail}]`, fetched from DummyJSON on first use and cached 1 h (needs internet; 502 only if it never loaded).
 - `curl -i localhost:8080/api/cart` (also `/api/me`, `/api/orders`) → 401 with `WWW-Authenticate: Bearer …`. A token without the `access_as_user` scope gets 403.
+- Cart, orders, receipts: `GET`/`PUT /api/cart`, `POST`/`GET /api/orders`, `GET /api/orders/{id}/receipt`, and the Lambda's `POST /internal/orders/{id}/receipt-ready` (HMAC only). They exist only with `APP_COSMOS_ENDPOINT` (it also needs `AZURE_CLIENT_ID`, or startup fails; the orders need the AWS settings). Without it (laptop, tests): 404 once past Security. The Cosmos client is built on the first request, never at startup.
+- `APP_RECEIPT_CALLBACK_SECRET` (property `app.receipt.callback-secret`): the callback's HMAC key, a Key Vault reference in the cloud. Unset: every callback gets 401. Never put a value in a file.
+- `./mvnw dependency:tree -Dincludes=io.netty,io.projectreactor.netty,io.projectreactor`: azure-cosmos brings Netty 4.2.20 and reactor-netty 1.3.7 (`reactor-bom.version` 2025.0.7 in `pom.xml`, see F1 in `docs/step-4-features.md`).
 - Sign-in: `APP_ENTRA_TENANT_ID` and `APP_ENTRA_API_CLIENT_ID` (set by `infra/azure/api.tf`). Without both (laptop, tests) every bearer token gets 401; with only one the app fails at startup. Startup never calls Entra: the signing keys load on the first token.
 
 Lambda (`functions/receipt/`):

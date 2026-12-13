@@ -74,7 +74,7 @@ class SecurityConfigTest {
 
     @Test
     void aTokenWithTheScopeGetsThrough() throws Exception {
-        // No cart controller until Slice 4: a 404 shows Security let the request through.
+        // No Cosmos here, so no cart controller: a 404 shows Security let the request through.
         mvc.perform(get("/api/cart").with(tokenWithScope())).andExpect(status().isNotFound());
     }
 
@@ -126,7 +126,8 @@ class SecurityConfigTest {
 
     @Test
     void theReceiptCallbackIgnoresBearerTokens() throws Exception {
-        // Its own chain has no resource server: a junk token is not a 401. No controller until Slice 4.
+        // Its own chain has no resource server: a junk token is not a 401. No Cosmos here, so no
+        // controller (with Cosmos: ReceiptCallbackControllerTest, the HMAC check's own 401).
         mvc.perform(post("/internal/orders/" + OID + "/receipt-ready")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer junk"))
                 .andExpect(status().isNotFound())

@@ -22,6 +22,10 @@
         <!-- SDK BOMs: one version each, every module inside them stays in step. -->
         <aws-sdk.version>2.60.4</aws-sdk.version>
         <azure-sdk-bom.version>1.3.10</azure-sdk-bom.version>
+        <!-- azure-cosmos (through azure-core-http-netty) is built and tested against reactor-core 3.8.7
+             and reactor-netty 1.3.7; Boot 4.2.0 would give it 3.9.0 / 1.4.0. The Azure SDK's tested set
+             wins, as in Step 3. Netty itself stays on Boot's version (a patch above Azure's). -->
+        <reactor-bom.version>2025.0.7</reactor-bom.version>
     </properties>
 
     <dependencyManagement>
@@ -59,7 +63,10 @@
             <artifactId>spring-boot-starter-restclient</artifactId>
         </dependency>
 
-        <!-- Azure: the managed identity's token for the AWS federation. JDK HttpClient instead of Netty. -->
+        <!-- Azure: the managed identity's token for the AWS federation and Cosmos DB.
+             azure-cosmos brings Netty anyway (below), so this exclusion no longer keeps Netty out of
+             the image; it keeps azure-identity's own dependencies honest. The credential is pinned to
+             the JDK HttpClient in AzureConfig, whichever HTTP client azure-core finds first. -->
         <dependency>
             <groupId>com.azure</groupId>
             <artifactId>azure-identity</artifactId>
@@ -73,6 +80,13 @@
         <dependency>
             <groupId>com.azure</groupId>
             <artifactId>azure-core-http-jdk-httpclient</artifactId>
+        </dependency>
+
+        <!-- Cosmos DB for NoSQL: carts and orders. Talks to the account over HTTPS through its own
+             reactor-netty client (gateway mode). Version from azure-sdk-bom. -->
+        <dependency>
+            <groupId>com.azure</groupId>
+            <artifactId>azure-cosmos</artifactId>
         </dependency>
 
         <!-- AWS: STS (web identity swap) and S3. Sync clients use the default Apache client, so no Netty. -->
