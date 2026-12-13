@@ -50,3 +50,4 @@ npm-debug.log*
 Thumbs.db
 .claude/settings.local.json
 CLAUDE.local.md
+.claude/settings.json
