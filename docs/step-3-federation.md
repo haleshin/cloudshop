@@ -219,7 +219,7 @@ Package `io.github.haleshin.cloudshop`.
 - [x] Look at the chain (good for the video). Done: the object is there (ETag = the probe's, SSE AES256, expiry set by `expire-objects`); two `cloudshop-receipt` lines with `key=orders/federation-probe.json`, one per probe (01:06:32Z, 01:09:50Z); CloudTrail `AssumeRoleWithWebIdentity` at 01:06:28Z for `cloudshop-app-api`, session `cloudshop-api`, user = the `sub` in the trust policy.
   - the object `orders/federation-probe.json` in the bucket, **and** a `cloudshop-receipt` log line with `key=orders/federation-probe.json` (the probe also proves the S3 → Lambda trigger). The deploy log's federation step already prints that line, or a warning if it didn't show within 2 minutes;
   - a CloudTrail event `AssumeRoleWithWebIdentity` for `cloudshop-app-api`, session `cloudshop-api`.
-- [ ] Open a no-op PR. The plan comment should show Azure "1 to change" (the image tag only) and AWS "No changes", with no warning.
+- [x] Open a no-op PR. The plan comment should show Azure "1 to change" (the image tag only) and AWS "No changes", with no warning.
 
 ## Later slices / later steps
 
