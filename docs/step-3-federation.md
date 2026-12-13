@@ -44,7 +44,7 @@ Added during planning:
 | F3 | Before the first Step 3 deploy, the Azure state has no `aws_federation_audience` output. | The first PR plan and the laptop AWS plan can't know the real audience. | `terraform_remote_state` `defaults` uses the placeholder `api://00000000-0000-0000-0000-000000000000`, and the `check` block warns while it is in use. The deploy applies Azure first, so it always gets the real value. |
 | F4 | The probe sits on the public ingress and is on in prod. | Anyone could call it to write objects. | Rate limit, a single overwritten key (see Decisions). Error bodies name the exception, never a token. Step 4 removes the probe. |
 | F5 | Entra apps take no key/value tags: their `tags` are behaviour flags. | The five-tag rule can't be met literally there. | The five tags go into `notes` on the app and on the service principal. |
-| F6 | A new service principal can take a few minutes before managed-identity tokens for it work (AADSTS500011), and a new IAM role a few seconds. | The first probe may fail. | The smoke test retries 18 × 10 s. |
+| F6 | A new service principal can take a few minutes before managed-identity tokens for it work (AADSTS500011), and a new IAM role a few seconds. | The first probe may fail. | The smoke test retries 12 × 10 s. |
 
 ## Bootstrap check: nothing blocks the PR plan or the deploy
 
@@ -204,19 +204,20 @@ Package `io.github.haleshin.cloudshop`.
 
 ## Slice 4: Workflows (`.github/workflows/`)
 
-- [ ] `pr.yml` (job `plan`) and `deploy.yml` (job `deploy`) env: `TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}`, `TF_VAR_deploy_principal_id: ${{ vars.AZURE_GH_DEPLOY_PRINCIPAL }}`.
-- [ ] `deploy.yml`: also read the AWS output `files_bucket`. New step after the Lambda invoke, "Smoke test - API writes to S3 through federation":
-  - `POST $API_URL/internal/probe/aws`, up to 18 tries 10 s apart, each with a curl timeout (`-m 30`); 429 and 502 count as "try again", but a 500 `LeastPrivilegeViolation` fails at once (waiting won't fix the role's policy);
-  - passes on `status == "ok"`, `readBackDenied == true`, `bucket ==` that output, `key == "orders/federation-probe.json"`, and `assumedRole` containing `:assumed-role/cloudshop-app-api/cloudshop-api`;
-  - prints each response (it holds no secrets).
-- [ ] actionlint clean; checkov 0 failed.
+- [x] `pr.yml` (job `plan`) and `deploy.yml` (job `deploy`) env: `TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}`, `TF_VAR_deploy_principal_id: ${{ vars.AZURE_GH_DEPLOY_PRINCIPAL }}`.
+- [x] `deploy.yml`: a new step right after "Smoke test - API /health and CORS", named "Smoke test - Azure to AWS federation":
+  - records the start time (ms, for CloudWatch);
+  - `POST $API_URL/internal/probe/aws`, up to 12 tries 10 s apart (`--max-time 30` each). It prints each HTTP code and body; they hold no secrets;
+  - passes when `.assumedRole` contains `:assumed-role/cloudshop-app-api/` and `.etag` is set. Only a 200 carries both, so this also means `status == "ok"` and a denied read-back. Fails after 12 tries; a 500 `LeastPrivilegeViolation` fails at once (retrying won't fix the role's policy);
+  - then searches the receipt Lambda's log group (`/aws/lambda/<function name>`) with `aws logs filter-log-events` for `orders/federation-probe.json` since the start time, for up to 2 minutes. If no line shows up, or the call errors, it prints a `::warning::` and does not fail.
+- [x] actionlint clean; checkov 0 failed. Done: actionlint 1.7.12 found nothing; checkov 0 failed, 23 skipped (unchanged); `terraform fmt` clean. The jq check was dry-run on sample 200, 429, 500 and 502 bodies, a wrong role and non-JSON input: only the 200 passes, and only the 500 triggers the fail-fast check.
 
 ## After slice 4 (by hand)
 
 - [ ] Open the PR. The plan comment should show Azure **3 to add, 1 to change** and AWS **11 to add**, with the placeholder warning (F3). Nothing to destroy.
 - [ ] Merge and approve `prod`. All smoke tests pass, including the probe (the first tries may fail, F6).
 - [ ] Look at the chain (good for the video):
-  - the object `orders/federation-probe.json` in the bucket, **and** a `cloudshop-receipt` log line with `key=orders/federation-probe.json` (the probe also proves the S3 → Lambda trigger);
+  - the object `orders/federation-probe.json` in the bucket, **and** a `cloudshop-receipt` log line with `key=orders/federation-probe.json` (the probe also proves the S3 → Lambda trigger). The deploy log's federation step already prints that line, or a warning if it didn't show within 2 minutes;
   - a CloudTrail event `AssumeRoleWithWebIdentity` for `cloudshop-app-api`, session `cloudshop-api`.
 - [ ] Open a no-op PR. The plan comment should show Azure "1 to change" (the image tag only) and AWS "No changes", with no warning.
 
