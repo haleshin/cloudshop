@@ -1,5 +1,6 @@
 # ---------------------------------------------------------------------------
-# Files bucket: orders (written by the API) and, from Step 4, PDF receipts.
+# Files bucket: orders (written by the API) and PDF receipts (written by the
+# receipt Lambda).
 # Private, encrypted, HTTPS only. Every new orders/*.json starts the receipt
 # Lambda.
 # ---------------------------------------------------------------------------
@@ -116,10 +117,11 @@ resource "aws_s3_bucket_notification" "files" {
     lambda_function_arn = aws_lambda_function.receipt.arn
     events              = ["s3:ObjectCreated:*"]
     filter_prefix       = "orders/"
-    # Keep this suffix: only order files (orders/<id>.json) start the Lambda,
-    # never receipts or anything else. The Step 3 probe's fixed key
-    # orders/federation-probe.json also matches, so each probe invokes the
-    # (still no-op) Lambda. Step 4 removes the probe.
+    # Keep this prefix and suffix: only order files start the Lambda, never
+    # the receipts/*.pdf it writes itself, so it can't trigger itself. The
+    # Lambda then handles only orders/<UUID>.json and skips any other key,
+    # such as the old Step 3 probe object orders/federation-probe.json (left
+    # to expire after 90 days).
     filter_suffix = ".json"
   }
 

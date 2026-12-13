@@ -41,5 +41,34 @@ output "aws_files_bucket" {
   value       = local.aws_files_bucket
 }
 
+output "api_client_id" {
+  description = "Client ID of cloudshop-api: the `aud` of its v2 access tokens."
+  value       = azuread_application.api.client_id
+}
+
+output "api_scope" {
+  description = "The scope the SPA asks for (api://<API client ID>/access_as_user). Written into config.json."
+  value       = "${azuread_application_identifier_uri.api.identifier_uri}/access_as_user"
+}
+
+output "web_client_id" {
+  description = "Client ID of cloudshop-web, the SPA. Written into config.json."
+  value       = azuread_application.web.client_id
+}
+
+output "cosmos_endpoint" {
+  value = azurerm_cosmosdb_account.main.endpoint
+}
+
+output "key_vault_name" {
+  value = azurerm_key_vault.main.name
+}
+
+output "receipt_callback_secret" {
+  description = "The receipt-callback secret. Read only by infra/aws (remote state), which puts it into Secrets Manager for the Lambda."
+  value       = random_password.receipt_callback.result
+  sensitive   = true
+}
+
 # The Static Web App's api_key (deploy token) is never an output: the deploy job
 # fetches it at run time with az staticwebapp secrets list.

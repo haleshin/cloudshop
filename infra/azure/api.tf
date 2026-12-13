@@ -48,8 +48,11 @@ resource "azurerm_monitor_diagnostic_setting" "env" {
 }
 
 # ---------------------------------------------------------------------------
-# The API. Its own identity gets Entra tokens for cloudshop-aws-federation and
-# swaps them for AWS credentials (see aws-federation.tf): no stored keys.
+# The API. Its own identity is its only credential, with no stored keys:
+#   - AWS: it gets Entra tokens for cloudshop-aws-federation and swaps them for
+#     AWS credentials (aws-federation.tf);
+#   - Cosmos DB: the data-plane role Data Contributor (cosmos.tf);
+#   - Key Vault: Secrets User, for the receipt-callback secret (keyvault.tf).
 # ---------------------------------------------------------------------------
 resource "azurerm_user_assigned_identity" "api" {
   name                = "id-cloudshop-api"
@@ -71,15 +74,28 @@ resource "azurerm_container_app" "api" {
     identity_ids = [azurerm_user_assigned_identity.api.id]
   }
 
+  # A Key Vault reference: Container Apps reads the value with the API's
+  # identity. The versionless ID means it follows the latest version.
+  secret {
+    name                = "receipt-callback-secret"
+    key_vault_secret_id = azurerm_key_vault_secret.receipt_callback.versionless_id
+    identity            = azurerm_user_assigned_identity.api.id
+  }
+
   template {
     min_replicas = 0 # scale to zero: no cost while idle
     max_replicas = 1
 
     container {
-      name   = "api"
-      image  = var.api_image
-      cpu    = 0.25
-      memory = "0.5Gi"
+      name  = "api"
+      image = var.api_image
+
+      # Spring Security + the Cosmos SDK (with Netty) need more than 0.25 vCPU /
+      # 0.5 GiB. 0.5 / 1Gi is a valid Consumption pair, still in the free grant
+      # with scale to zero. The Dockerfile's MaxRAMPercentage=75 gives a heap
+      # of about 768 MB.
+      cpu    = 0.5
+      memory = "1Gi"
 
       env {
         name  = "APP_CORS_ALLOWED_ORIGINS"
@@ -110,12 +126,32 @@ resource "azurerm_container_app" "api" {
         value = azuread_application_identifier_uri.aws_federation.identifier_uri
       }
 
+      # Sign-in: the API accepts v2 access tokens from this tenant whose
+      # audience is cloudshop-api's client ID (entra.tf).
       env {
-        name  = "APP_PROBE_ENABLED"
-        value = "true" # Step 3 only; Step 4 removes the probe
+        name  = "APP_ENTRA_TENANT_ID"
+        value = data.azurerm_client_config.current.tenant_id
       }
 
-      # A cold JVM at 0.25 vCPU is slow: allow up to 2 minutes (24 x 5 s) to start.
+      env {
+        name  = "APP_ENTRA_API_CLIENT_ID"
+        value = azuread_application.api.client_id
+      }
+
+      # Carts and orders. No key: the identity's Cosmos role (cosmos.tf).
+      env {
+        name  = "APP_COSMOS_ENDPOINT"
+        value = azurerm_cosmosdb_account.main.endpoint
+      }
+
+      # Checks the receipt Lambda's signed callback. From the Key Vault
+      # reference above, never a plain value.
+      env {
+        name        = "APP_RECEIPT_CALLBACK_SECRET"
+        secret_name = "receipt-callback-secret"
+      }
+
+      # A cold JVM at 0.5 vCPU is slow: allow up to 2 minutes (24 x 5 s) to start.
       startup_probe {
         transport               = "HTTP"
         port                    = 8080
@@ -148,4 +184,8 @@ resource "azurerm_container_app" "api" {
       percentage      = 100
     }
   }
+
+  # The Key Vault reference is checked when the app is saved: wait until the
+  # identity's new Key Vault role works (keyvault.tf).
+  depends_on = [time_sleep.kv_rbac]
 }

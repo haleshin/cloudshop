@@ -30,6 +30,8 @@ build/
 *.jar
 !**/gradle/wrapper/gradle-wrapper.jar
 !**/.mvn/wrapper/maven-wrapper.jar
+# Dummy jar for the AWS stack's terraform test (never uploaded: the provider is mocked)
+!infra/aws/tests/fixtures/receipt.jar
 HELP.md
 
 # Angular / Node

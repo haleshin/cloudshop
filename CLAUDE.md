@@ -4,10 +4,18 @@ CSE415 (Fundamentals of Cloud Computing) term project, solo, by Ozan. A delibera
 
 ## Where we are
 
-- Done: Step 0 (accounts, budgets), Step 1 (bootstrap stacks in `infra/bootstrap/`, GitHub OIDC smoke test), Step 2 (walking skeleton: Angular page on Static Web Apps, Spring Boot `GET /health` on Container Apps, no-op Java 21 Lambda, all deployed by the pipeline; runbook `docs/step-2-walking-skeleton.md`).
-- Now: **Step 3, federation**. Done when a merge to `main` deploys, through the pipeline only: an Entra app `cloudshop-aws-federation`, an AWS OIDC provider for Entra and the role `cloudshop-app-api`, the bucket `cloudshop-app-files-<account ID>` whose `orders/*.json` uploads trigger the (still no-op) receipt Lambda, and an API that writes to that bucket with credentials from the federation (no stored keys), proven by the deploy's `POST /internal/probe/aws` smoke test. Four slices: 1 `infra/azure`, 2 `infra/aws`, 3 `backend`, 4 workflows.
-- The working plan and checklist for this step: `docs/step-3-federation.md`. Tick items there as slices finish.
-- Later steps (do NOT build yet): 4) products from DummyJSON, Entra sign-in, cart in Cosmos DB, checkout -> order JSON in S3 -> Lambda builds a PDF receipt -> callback to the API, GA4 events; 5) README, video, `terraform destroy`.
+- Done: Step 0 (accounts, budgets), Step 1 (bootstrap stacks in `infra/bootstrap/`, GitHub OIDC smoke test), Step 2 (walking skeleton: Angular page on Static Web Apps, Spring Boot `GET /health` on Container Apps, no-op Java 21 Lambda, all deployed by the pipeline; runbook `docs/step-2-walking-skeleton.md`), Step 3 (Entra → AWS federation: the API writes to `cloudshop-app-files-<account ID>` with no stored keys; runbook `docs/step-3-federation.md`).
+- Now: **Step 4, features**. Done when a merge to `main` deploys, through the pipeline only:
+  - products from DummyJSON (priced only by the API);
+  - Entra sign-in: apps `cloudshop-api` and `cloudshop-web`;
+  - the cart in Cosmos DB (free tier, keys off);
+  - checkout → `orders/<uuid>.json` in S3 → the Lambda builds `receipts/<id>.pdf` → an HMAC-signed callback to `POST /internal/orders/{id}/receipt-ready` → a 5-minute download link;
+  - GA4 events;
+  - the Step 3 probe removed, and a synthetic-order smoke test in its place.
+
+  Seven slices: 1 `infra/azure`, 2 `infra/aws`, 3 backend sign-in and products, 4 backend cart, orders and receipts, 5 `functions/receipt`, 6 frontend, 7 workflows.
+- The working plan and checklist for this step: `docs/step-4-features.md`. Tick items there as slices finish.
+- Later steps (do NOT build yet): 5) README, video, `terraform destroy`.
 
 ## Ground rules
 
@@ -88,18 +96,22 @@ Frontend (`frontend/`, Node 24, Angular 22.3):
 
 Azure stack (`infra/azure/`):
 - `terraform fmt -check -recursive infra`, then in `infra/azure`: `terraform init -backend=false && terraform validate`.
+- Unit tests, offline (every provider mocked): in `infra/azure`, `terraform test` (after `init -backend=false`). `tests/step4.tftest.hcl`.
 - tflint without installing it (plugins cached outside the repo): `docker run --rm -v "$PWD":/data -w /data -v ~/.cache/tflint:/plugins -e TFLINT_PLUGIN_DIR=/plugins ghcr.io/terraform-linters/tflint:v0.66.0 --init`, then the same command without `--init`.
-- checkov: see "Repo-wide checks" (3.4.14 has no checks for most of these resource types, so few results here is normal).
+- checkov: see "Repo-wide checks" (10 inline skips here, each with a reason: 4 in `cosmos.tf`, 6 in `keyvault.tf`).
+- tflint: `azurerm_resources_missing_prevent_destroy` is ignored inline on the Cosmos and Key Vault resources (Step 5 destroys everything).
 - A real plan is run by Ozan only: "Run a plan from your laptop" in `docs/step-2-walking-skeleton.md`.
 
 AWS stack (`infra/aws/`):
 - In `infra/aws`: `terraform init -backend=false && terraform validate`.
-- tflint: the same Docker command as for the Azure stack, run in `infra/aws` (aws rule set 0.50.0). checkov: see "Repo-wide checks" (12 inline skips here, each with a reason: 8 in `lambda.tf`, 4 in `storage.tf`).
+- Unit tests, offline (aws mocked, the Azure remote state overridden): in `infra/aws`, `terraform test` (after `init -backend=false`). `tests/step4.tftest.hcl`; `lambda_jar_path` is the empty-zip fixture `tests/fixtures/receipt.jar` (kept in Git by a `.gitignore` exception).
+- On the laptop, `infra/aws/.terraform` may hold the S3 backend from a laptop plan, and then `init -backend=false` still tries to reach S3. Prefix the init, validate and test with `TF_DATA_DIR=<some other dir>`.
+- tflint: the same Docker command as for the Azure stack, run in `infra/aws` (aws rule set 0.50.0). checkov: see "Repo-wide checks" (14 inline skips here, each with a reason: 8 in `lambda.tf`, 4 in `storage.tf`, 2 in `secrets.tf`).
 - A real plan is run by Ozan only: "Run a plan from your laptop (AWS)" in `docs/step-2-walking-skeleton.md`.
 - `terraform fmt -check -recursive infra` also flags the gitignored `infra/bootstrap/aws/terraform.tfvars` on the laptop; CI never sees that file.
 
 Repo-wide checks (run from the repo root; `pr.yml` job `iac` runs the same, with the images pinned by digest):
-- checkov: `docker run --rm -v "$PWD":/tf:ro -w /tf bridgecrew/checkov:3.4.14 --config-file .checkov.yaml`. Scans Terraform (both stacks and the bootstrap), the Dockerfile and the workflows. Expected: 0 failed, 23 skipped, all inline with a reason. Never add repo-wide skips to `.checkov.yaml`.
+- checkov: `docker run --rm -v "$PWD":/tf:ro -w /tf bridgecrew/checkov:3.4.14 --config-file .checkov.yaml`. Scans Terraform (both stacks and the bootstrap), the Dockerfile and the workflows. Expected: 0 failed, 35 skipped, all inline with a reason. Never add repo-wide skips to `.checkov.yaml`.
 - actionlint (with shellcheck for the `run:` scripts): `docker run --rm -v "$PWD":/repo:ro -w /repo rhysd/actionlint:1.7.12 -color`. Expected: no output. It doesn't know every action's inputs (e.g. `Azure/static-web-apps-deploy`): check those against the pinned `action.yml`.
 - Pin a new action: `git ls-remote https://github.com/<owner>/<repo> refs/tags/<tag> 'refs/tags/<tag>^{}'`. Use the `^{}` (peeled) commit if present, and write `@<sha> # <tag>`.
 
