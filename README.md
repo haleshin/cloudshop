@@ -43,6 +43,8 @@ docs/                    runbooks and diagrams
 
 1. [Step 1: Foundation](docs/step-1-foundation.md): budgets, state storage, GitHub OIDC identities.
 2. [Step 2: Walking skeleton](docs/step-2-walking-skeleton.md): application stacks (Azure, AWS) and the PR and deploy pipeline.
+3. [Step 3: Federation](docs/step-3-federation.md): the Azure API gets temporary AWS credentials through Entra ID federation, with no stored keys.
+4. [Step 4: Features](docs/step-4-features.md): products, Entra sign-in, the cart in Cosmos DB, checkout to S3, PDF receipts from the Lambda, GA4 events, and a synthetic-order smoke test.
 
 ## Cost
 
@@ -60,6 +62,7 @@ TODO: estimate table and a screenshot of the actual cost on both accounts.
 | `Microsoft.Insights` resource provider registered on the subscription | The pipeline identities have no rights to register providers (`resource_provider_registrations = "none"`) |
 | GHCR package `cloudshop-api` set to public | Package visibility is a GitHub setting; the first push creates it private, and Container Apps pulls without credentials |
 | Required status checks on `main` (`backend`, `lambda`, `frontend`, `iac`, `plan`) | Repository setting; the checks exist only once `pr.yml` has run |
+| Demo user in the Entra tenant, for signing in on the video | A test account, not part of the app; the app is single-tenant, so only tenant users can sign in |
 
 ## Demo video
 

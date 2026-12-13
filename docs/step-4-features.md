@@ -346,7 +346,7 @@ No token or a bad one → 401; a valid token without the scope → 403 `insuffic
   - the Lambda: CKV_AWS_116, 50 and 173 (new reasons).
 
   Repo-wide, on a copy without `cloudshop-clean/`: 0 failed, 35 skipped. The counts are updated in `.checkov.yaml` and CLAUDE.md.
-- [ ] By hand: run the AWS laptop plan. Expected: 3 to add, 1 to change, plus the placeholder warning.
+- [x] By hand: run the AWS laptop plan. Expected: 3 to add, 1 to change, plus the placeholder warning.
 
 ## Slice 3: Backend, sign-in and products (`backend/`)
 
@@ -510,15 +510,15 @@ No token or a bad one → 401; a valid token without the scope → 403 `insuffic
 
 ## After slice 7 (by hand)
 
-- [ ] Open the PR. The plan comment should show Azure **22 to add, 1 to change** and AWS **3 to add, 1 to change**, with the placeholder warning. Nothing to destroy.
-- [ ] Merge and approve `prod`. All smoke tests pass, including the synthetic order.
-- [ ] End to end in the browser (F3; good for the video): sign in → add to cart → checkout → "My orders" turns ready → "Download receipt" → the PDF downloads. Then look at:
+- [x] Open the PR. The plan comment should show Azure **22 to add, 1 to change** and AWS **3 to add, 1 to change**, with the placeholder warning. Nothing to destroy.
+- [x] Merge and approve `prod`. All smoke tests pass, including the synthetic order.
+- [x] End to end in the browser (F3; good for the video): sign in → add to cart → checkout → "My orders" turns ready → "Download receipt" → the PDF downloads. Then look at:
   - the order document in Data Explorer (Entra auth);
   - `orders/<id>.json` and `receipts/<id>.pdf` in S3;
   - the Lambda log line `callback=204 order=<id>`;
   - CloudTrail `AssumeRoleWithWebIdentity`;
   - the events in GA4 DebugView / Realtime.
-- [ ] Open a no-op PR. The plan comment should show Azure "1 to change" (the image tag only) and AWS "No changes", with no warning.
+- [x] Open a no-op PR. The plan comment should show Azure "1 to change" (the image tag only) and AWS "No changes", with no warning.
 
 ## Verification (per slice, nothing touches the cloud)
 
