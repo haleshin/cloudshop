@@ -65,13 +65,30 @@ Changed in Slice 6 (Ozan's Slice 6 spec against the plan above; the doc's `confi
 - **Signed out**, "Add to cart" sends nothing and the sidebar says "Sign in to add items to your cart." with a Sign in button (no automatic redirect). With empty Entra values the page says "Sign-in not configured".
 - **Laptop against the cloud API**: the API's CORS allows only the SWA origin, so `frontend/proxy.conf.mjs` (no values) proxies `/api` and `/health` and drops `Origin`. The local Entra values go in `public/config.json` under `git update-index --skip-worktree` (CLAUDE.md).
 
+Changed in Slice 7 (Ozan's Slice 7 prompt against this doc; the doc won except where Ozan decided otherwise):
+- **Ozan's decisions**: `config.json` in the nested shape above, and the smoke test checks `entra.clientId` and `entra.apiScope`. The synthetic order has exactly the API's `OrderFile` shape (`customerName`, `price`). **Both smoke-test objects are deleted at the end by a `trap`, even on failure** (was: left for the 90-day lifecycle).
+- **From the prompt, added to the doc's plan**:
+  - an empty `GA4_MEASUREMENT_ID` is a `::warning::`, not a failure;
+  - `GET /api/products` gets up to 6 tries, 10 s apart (DummyJSON is outside our control);
+  - the callback=401 message says "the two vaults disagree".
+- **The doc kept over the prompt**:
+  - the products check also wants `id`, `title` and `price` on every item;
+  - the cart's 401 must carry `WWW-Authenticate: Bearer`;
+  - the CORS preflight check stays;
+  - the unsigned callback uses a random UUID (not all zeros) and also checks `InvalidSignature` and no `WWW-Authenticate`;
+  - the synthetic `userId` is the zero GUID (not `"smoke-test"`);
+  - the wait is 18 × 10 s of log polling (not 2 min of `head-object`, then the log): the Lambda logs its line only after it has put the PDF, so the line proves the receipt too;
+  - any callback status other than 404 and 401 also fails at once;
+  - `pr.yml` `iac` runs `terraform test`.
+- **A failed delete** at the end is only a `::warning::`: the 90-day lifecycle removes the object anyway. If the step fails before the Lambda has finished, the Lambda may still write the receipt after the trap ran; that one PDF then expires after 90 days.
+
 ## Findings (checked 2026-12-13)
 
 | # | Finding | Handling |
 |---|---|---|
 | F1 | **azure-cosmos brings Netty back.** azure-cosmos 4.83.0 depends on `azure-core-http-netty` (1.17.0 in BOM 1.3.10), built against **reactor-netty-http 1.3.7, reactor-core 3.8.7 and Netty 4.2.19**. Spring Boot 4.2.0 manages **reactor-bom 2026.0.0 (reactor-netty 1.4.0, reactor-core 3.9.0) and Netty 4.2.20**, so by default Maven would give Cosmos reactor-netty 1.4.0, a minor version Azure has never tested. Even the newest `azure-core-http-netty` (1.18.0, 4 Dec 2026) still uses 1.3.x. Step 3's "no Netty in the API" can't hold with azure-cosmos. | `<reactor-bom.version>2025.0.7</reactor-bom.version>` in `backend/pom.xml`: exactly Azure's reactor-core 3.8.7 and reactor-netty 1.3.7 ("the BOM's tested set wins", as in Step 3). Netty stays on Boot's 4.2.20 (a patch above 4.2.19). Jackson 2 stays on Boot's 2.21.8 (Azure wants 2.18.11; azure-core has run on 2.21.8 since Step 3). The API is MVC, so Spring itself barely uses Reactor. The image grows by the Netty jars. **Recorded in Slice 4** (`dependency:tree`): `azure-cosmos 4.83.0 → azure-core-http-netty 1.17.0 → netty-* 4.2.20.Final` (including native epoll/kqueue/QUIC and `netty-tcnative-boringssl-static 2.0.85.Final` for every OS) and `reactor-netty-http/-core 1.3.7`; `azure-core 1.61.0 → reactor-core 3.8.7`; Jackson 2 2.21.8 with jsr310. The jar went to 79 MB. azure-core keeps every `HttpClientProvider` it finds and uses the first, so `AzureConfig` pins the credential to `JdkHttpClientBuilder` explicitly. |
 | F2 | **Key Vault on `terraform destroy`.** azurerm purges a deleted vault by default, which needs `deletedVaults/purge` at subscription scope. The deploy identity doesn't have that, so Step 5's destroy would fail. | `features { key_vault { purge_soft_delete_on_destroy = false } }`, `soft_delete_retention_days = 7`, no purge protection (inline checkov skip). On create, the provider's soft-deleted-vault check gets a 403 and treats it as "none" (checked in the 4.81.0 source), so the create works. |
-| F3 | **Without the probe, the pipeline no longer proves the federation.** The probe was the only pipeline check of MI → STS → S3. | **Synthetic order**: after the AWS apply, the deploy job puts a valid `orders/<new uuid>.json` with the fixed fake `userId` `00000000-0000-0000-0000-000000000000`. It waits up to 3 min (18 × 10 s) for the Lambda log line `callback=404 order=<uuid>`. That line proves S3 → Lambda, the Lambda's S3 read and write, its Secrets Manager read, that AWS can reach the API, and **an accepted HMAC** (the signature is checked before the lookup). `callback=401` fails at once (the two clouds' secrets differ), and so does no line within 3 min. The other new smoke tests stay as well. The API side of the federation (MI → STS → S3 put) is proven only by a real checkout, by hand. |
+| F3 | **Without the probe, the pipeline no longer proves the federation.** The probe was the only pipeline check of MI → STS → S3. | **Synthetic order**: after the AWS apply, the deploy job puts a valid `orders/<new uuid>.json` with the fixed fake `userId` `00000000-0000-0000-0000-000000000000`. It waits up to 3 min (18 × 10 s) for the Lambda log line `callback=404 order=<uuid>`, then deletes both objects (a `trap`, pass or fail). That line proves S3 → Lambda, the Lambda's S3 read and write, its Secrets Manager read, that AWS can reach the API, and **an accepted HMAC** (the signature is checked before the lookup). `callback=401` fails at once ("the two vaults disagree"), any other status too, and so does no line within 3 min. The other new smoke tests stay as well. The API side of the federation (MI → STS → S3 put) is proven only by a real checkout, by hand. |
 | F4 | The secret's refresh finds the vault from its URL (`KeyVaultIDFromBaseUrl`). On a cache miss it **lists every vault in the subscription**, which our RG-scoped identities can't do. | Refreshing `azurerm_key_vault` fills that cache (`AddToCache`), and the secret depends on the vault, so the vault is always refreshed first. Residual risk: if a plan ever fails with `AuthorizationFailed` on `Microsoft.KeyVault/vaults/read` at subscription scope, that is a bootstrap change. Stop and tell Ozan. |
 | F5 | Refreshing `azurerm_key_vault_secret` reads the value (data plane `secrets/getSecret`), and the plan role has no data actions. | No bootstrap change: the bootstrap output `gh_plan_principal_id` already says "The Azure stack grants it read access to Key Vault secrets". The stack gives the plan identity **Key Vault Secrets User** on the vault (`AZURE_GH_PLAN_PRINCIPAL`). That exposes nothing new: the plan identity can already read the state, which holds the `random_password`. The first PR plan has no secret to refresh yet. |
 | F6 | A presigned URL dies when the credentials that signed it expire. The SDK prefetches new credentials only 5 min before expiry, and blocks at 1 min, so a "5-minute" link could die after 1 minute. | `staleTime(6 min)` and `prefetchTime(10 min)` on `StsAssumeRoleWithWebIdentityCredentialsProvider`. Credentials that sign a URL then always have more than 6 minutes left. |
@@ -102,7 +119,7 @@ Each new resource, checked against `infra/bootstrap/azure/identities.tf` and `in
 | Lambda role inline policy | `ReadOnlyAccess` | `AppRolesOnlyWithBoundary` (`PutRolePolicy` with the boundary) |
 | Boundary vs. the Lambda's new rights | n/a | `s3:*` on `cloudshop-app-*` ✓, `secretsmanager:GetSecretValue` on `cloudshop-*` ✓ (the secret ARN's random `-AbCdEf` suffix still matches). AWS-managed key: no KMS rights needed |
 | Lambda update | `lambda:Get*` | PowerUserAccess; `PassRole` to Lambda is allowed if the provider sends the role |
-| Deploy smoke test: synthetic order put + `logs filter-log-events` | n/a | PowerUserAccess (`s3:*`, `logs:*`); the bucket policy only denies non-TLS. This is the deploy role, not an app role, so the boundary doesn't apply |
+| Deploy smoke test: synthetic order put, `logs filter-log-events`, then delete-object ×2 | n/a | PowerUserAccess (`s3:*`, `logs:*`); the bucket policy only denies non-TLS. This is the deploy role, not an app role, so the boundary doesn't apply |
 | Resource providers | `Microsoft.DocumentDB`, `Microsoft.KeyVault` are already in the bootstrap's list | same |
 
 Residual risks: F4, and Graph's exact behaviour (proven only by the first PR plan and the first deploy). If anything fails with `Authorization_RequestDenied` or `AuthorizationFailed`, stop: that is a bootstrap change.
@@ -432,23 +449,25 @@ No token or a bad one → 401; a valid token without the scope → 403 `insuffic
 
 ## Slice 7: Workflows (`.github/workflows/`)
 
-- [ ] `pr.yml` (job `plan`) and `deploy.yml` (job `deploy`) env: `TF_VAR_plan_principal_id: ${{ vars.AZURE_GH_PLAN_PRINCIPAL }}`, `TF_VAR_owner_principal_id: ${{ vars.AZURE_OWNER_PRINCIPAL }}`.
-- [ ] `pr.yml`, job `iac`: a `terraform test` step for both stacks (offline mocks; `lambda_jar_path` points at the fixture).
-- [ ] `deploy.yml`:
+- [x] `pr.yml` (job `plan`) and `deploy.yml` (job `deploy`) env: `TF_VAR_plan_principal_id: ${{ vars.AZURE_GH_PLAN_PRINCIPAL }}`, `TF_VAR_owner_principal_id: ${{ vars.AZURE_OWNER_PRINCIPAL }}`.
+- [x] `pr.yml`, job `iac`: a `terraform test` step for both stacks, after `validate` (it reuses that init; offline mocks; the AWS test's `lambda_jar_path` is the fixture, set in the `.tftest.hcl`).
+- [x] `deploy.yml`:
   - timeout 45 min (F11);
-  - "Azure - read the outputs" also reads `tenant_id`, `web_client_id` and `api_scope`, and the AWS apply step outputs `files_bucket`;
-  - `config.json` is written with `jq`, in the shape above, plus `GA4_MEASUREMENT_ID`;
-  - delete "Smoke test - Azure to AWS federation".
-- [ ] New smoke tests:
-  - `GET /api/products` has at least one item with id, title and price;
+  - "Azure - read the outputs" also reads `tenant_id`, `web_client_id` and `api_scope`, and "AWS - apply" outputs `files_bucket`;
+  - `config.json` is written with `jq`, in the shape above, plus `GA4_MEASUREMENT_ID`. An empty ID is a `::warning::`;
+  - "Smoke test - Azure to AWS federation" deleted;
+  - the header comment lists the smoke tests.
+- [x] New "Smoke test - API endpoints", right after `/health`. Every check runs, and the step fails at the end if any failed:
+  - `GET /api/products` is a non-empty array whose items all have id, title and price (up to 6 tries, 10 s apart);
   - `GET /api/cart` without a token → 401 with `WWW-Authenticate: Bearer`;
-  - a preflight `OPTIONS /api/cart` from the SWA origin, asking for `authorization`, is allowed;
-  - an unsigned `POST /internal/orders/<random uuid>/receipt-ready` → 401, with no `WWW-Authenticate: Bearer` header and `.error == "InvalidSignature"` (proof that the HMAC check answered, not Security);
-  - the `config.json` check also tests `entra.clientId` and `apiScope`;
+  - a preflight `OPTIONS /api/cart` from the SWA origin, asking for `PUT` with `authorization,content-type` → 2xx, the origin allowed, `authorization` allowed;
+  - an unsigned `POST /internal/orders/<random uuid>/receipt-ready` → 401, no `WWW-Authenticate` and `.error == "InvalidSignature"` (proof that the HMAC check answered, not Security);
+  - the `config.json` check also tests `entra.clientId` and `entra.apiScope` (not empty);
   - the Lambda `{}` invoke stays.
-- [ ] "Smoke test - synthetic order" (F3), after the AWS apply and the API smoke tests (so the API is warm):
+- [x] "Smoke test - synthetic order to receipt" (F3), after the API smoke tests (so the API is warm), with the AWS deploy role:
   - record the start time (ms); `uuid=$(cat /proc/sys/kernel/random/uuid)`;
-  - `aws s3api put-object` `orders/$uuid.json` into `files_bucket`, `application/json`: an order with exactly the shape the API writes (the order JSON in "Contracts", `OrderFile` in the backend), built with `jq -n`, one line, the fake userId `00000000-0000-0000-0000-000000000000`:
+  - `trap cleanup EXIT` before the put: `aws s3api delete-object` for `orders/$uuid.json` and `receipts/$uuid.pdf`, pass or fail, keeping the step's exit code (a failed delete is a `::warning::`);
+  - `aws s3api put-object` `orders/$uuid.json` into `files_bucket`, `application/json`: an order with exactly the shape the API writes (the order JSON in "Contracts", `OrderFile` in the backend), built with `jq -nc`, the fake userId `00000000-0000-0000-0000-000000000000`:
 
     ```json
     {"orderId":"<uuid>","userId":"00000000-0000-0000-0000-000000000000","customerName":"Deploy smoke test",
@@ -457,11 +476,22 @@ No token or a bad one → 401; a valid token without the scope → 403 `insuffic
      "total":1.00}
     ```
 
-    The same field names and order as the API's (`customerName`, `price`; no `unitPrice`), and money as JSON numbers, so the Lambda parses it exactly as it parses a real checkout (checked: `jq -n … -c` prints these keys in this order);
-  - then up to 18 × 10 s of `aws logs filter-log-events` on the Lambda's log group for `"order=$uuid"`;
-  - pass on `callback=404 order=$uuid`. Fail at once on `callback=401` ("the callback secret differs between Azure and AWS") or any other status, and fail after 3 min with no line;
-  - it leaves `orders/<uuid>.json` and `receipts/<uuid>.pdf` behind; both expire after 90 days.
-- [ ] actionlint clean; checkov 0 failed; dry-run the jq checks on sample bodies.
+    The same field names and order as the API's (`customerName`, `price`; no `unitPrice`), and money as JSON numbers (jq 1.8 keeps `1.00`), so the Lambda parses it exactly as it parses a real checkout;
+  - then up to 18 × 10 s of `aws logs filter-log-events` on the Lambda's log group, from the start time, for `"order=$uuid"`. A function `verdict` greps `callback=<x> order=$uuid` from the whole text (tab-joined events and `[INFO]` prefixes don't matter);
+  - pass on `callback=404` (also when an earlier `callback=error` line precedes it, after an S3 retry). Fail at once on `callback=401` ("the two vaults disagree": Key Vault and Secrets Manager hold different secrets) or any other status, and fail after 3 min with no line.
+- [x] actionlint clean. checkov 0 failed, 35 skipped (on the tracked files without `cloudshop-clean/`). `terraform test`: Azure 1 passed, AWS 2 passed.
+- [x] Dry run of the synthetic-order step: its `run:` script, extracted from `deploy.yml` unchanged, against a stub `aws` and a no-op `sleep`. Results:
+  - `callback=404` → exit 0;
+  - `[ERROR] callback=401` → exit 1 with the vaults message;
+  - `callback=400` → exit 1;
+  - `callback=error` then `callback=404` on one tab-joined line → exit 0;
+  - no line, or only another order's line → exit 1 after 18 polls;
+  - a failed put → exit 254 (the AWS CLI's code);
+  - a failed delete → a warning, still exit 0;
+  - in every case both `delete-object` calls ran;
+  - the stored body has the keys `orderId,userId,customerName,createdAt,currency,items,total` and `productId,title,price,quantity,lineTotal`.
+
+  The jq and header checks of the other steps were dry-run on sample bodies: products good / `[]` / an error object / an item without price, the 401 bodies, `config.json` full / empty `clientId` / no `entra` / the old URL.
 
 ## After slice 7 (by hand)
 

@@ -71,7 +71,7 @@ docs/                    one runbook per step
 ## GitHub Actions
 
 - Cloud access only through OIDC. GitHub accepts exactly two subjects: `pull_request` (plan identities) and `environment:prod` (deploy identities). A job that signs in to a cloud must run in a pull request or in the `prod` environment.
-- Repository variables (identifiers, not secrets): `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_CLIENT_ID_PLAN`, `AZURE_CLIENT_ID_DEPLOY`, `AZURE_APP_RESOURCE_GROUP`, `AZURE_TFSTATE_RG`, `AZURE_TFSTATE_ACCOUNT`, `AZURE_TFSTATE_CONTAINER`, `AZURE_GH_PLAN_PRINCIPAL`, `AZURE_GH_DEPLOY_PRINCIPAL`, `AWS_REGION`, `AWS_ACCOUNT_ID`, `AWS_ROLE_ARN_PLAN`, `AWS_ROLE_ARN_DEPLOY`, `AWS_TFSTATE_BUCKET`, `AWS_APP_BOUNDARY_ARN`.
+- Repository variables (identifiers, not secrets): `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_CLIENT_ID_PLAN`, `AZURE_CLIENT_ID_DEPLOY`, `AZURE_APP_RESOURCE_GROUP`, `AZURE_TFSTATE_RG`, `AZURE_TFSTATE_ACCOUNT`, `AZURE_TFSTATE_CONTAINER`, `AZURE_GH_PLAN_PRINCIPAL`, `AZURE_GH_DEPLOY_PRINCIPAL`, `AWS_REGION`, `AWS_ACCOUNT_ID`, `AWS_ROLE_ARN_PLAN`, `AWS_ROLE_ARN_DEPLOY`, `AWS_TFSTATE_BUCKET`, `AWS_APP_BOUNDARY_ARN`; since Step 4 also `AZURE_OWNER_PRINCIPAL` (Terraform) and `GA4_MEASUREMENT_ID` (only the deploy's `config.json`).
 - Hardening: every action pinned to a full commit SHA with the version in a comment; `permissions: contents: read` at the top, extra permissions per job only.
 - `pr.yml`: tests, `terraform fmt`/`validate`/`tflint`/`checkov`, plan both stacks, post the plan text as one PR comment (updated on each push). Never upload plan files as artifacts: this repo is public and plan files contain secrets.
 - `deploy.yml`: on push to `main`: build and push the image, then one job in `environment: prod` (required reviewer) runs `plan -out` and applies that exact file (Azure, then AWS), then deploys the SPA. The Static Web Apps deploy token is fetched at run time with `az staticwebapp secrets list` and masked, never stored.
@@ -127,6 +127,8 @@ AWS stack (`infra/aws/`):
 Repo-wide checks (run from the repo root; `pr.yml` job `iac` runs the same, with the images pinned by digest):
 - checkov: `docker run --rm -v "$PWD":/tf:ro -w /tf bridgecrew/checkov:3.4.14 --config-file .checkov.yaml`. Scans Terraform (both stacks and the bootstrap), the Dockerfile and the workflows. Expected: 0 failed, 35 skipped, all inline with a reason. Never add repo-wide skips to `.checkov.yaml`.
 - actionlint (with shellcheck for the `run:` scripts): `docker run --rm -v "$PWD":/repo:ro -w /repo rhysd/actionlint:1.7.12 -color`. Expected: no output. It doesn't know every action's inputs (e.g. `Azure/static-web-apps-deploy`): check those against the pinned `action.yml`.
+- `pr.yml` job `iac` also runs `terraform test` in both stacks (after `init -backend=false`), the same unit tests as above.
+- Dry-run a deploy step's script without the cloud (as done for "Smoke test - synthetic order to receipt" in Slice 7): extract its `run:` block from `deploy.yml` with `awk` into the scratchpad, put a stub `aws` (records its arguments, prints sample log lines) and a no-op `sleep` first on `PATH`, set `RUNNER_TEMP` and the step's `env:` values, and run it with `bash -eo pipefail`. Never with the real `aws`.
 - Pin a new action: `git ls-remote https://github.com/<owner>/<repo> refs/tags/<tag> 'refs/tags/<tag>^{}'`. Use the `^{}` (peeled) commit if present, and write `@<sha> # <tag>`.
 
 <!-- Add build/test commands here as slices create them. -->
