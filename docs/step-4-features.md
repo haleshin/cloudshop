@@ -56,6 +56,15 @@ Added during planning:
   - `override_data` for `terraform_remote_state.azure`.
   - IAM asserts check the policy document's **inputs** (`data.aws_iam_policy_document.receipt_files.statement[*]`), never its mocked `.json`.
 
+Changed in Slice 6 (Ozan's Slice 6 spec against the plan above; the doc's `config.json` shape kept):
+- **Polling**: every 5 s for at most 2 minutes (24 polls), not 2 s for 60 s. A cold Lambda, a cold API and one S3 retry of the Lambda can pass 60 s.
+- **GA4 events**: only `add_to_cart`, `purchase` (`transaction_id` = the order id) and the custom `download_receipt` (`order_id`). `view_item_list` and `begin_checkout` dropped. Typed methods only, so no event can carry a name, an email or an oid.
+- **The token** goes only to `<apiBaseUrl>/api/cart` and `<apiBaseUrl>/api/orders[/…]`, an allow-list (was: every `/api/` route but products). The page never calls `/api/me`: the user's name comes from the MSAL account.
+- **Layout**: the API status line moved to the footer. "My orders" is its own component inside the sidebar. Status labels: "Generating receipt…", "Download receipt", "Failed"; after 2 minutes still pending: "Receipt not ready yet, reload later".
+- **Download** stays `location.assign(url)` (the spec said "open the URL"): the link is an attachment, so the page stays, and `window.open` after an `await` would be popup-blocked.
+- **Signed out**, "Add to cart" sends nothing and the sidebar says "Sign in to add items to your cart." with a Sign in button (no automatic redirect). With empty Entra values the page says "Sign-in not configured".
+- **Laptop against the cloud API**: the API's CORS allows only the SWA origin, so `frontend/proxy.conf.mjs` (no values) proxies `/api` and `/health` and drops `Origin`. The local Entra values go in `public/config.json` under `git update-index --skip-worktree` (CLAUDE.md).
+
 ## Findings (checked 2026-12-13)
 
 | # | Finding | Handling |
@@ -391,36 +400,35 @@ No token or a bad one → 401; a valid token without the scope → 403 `insuffic
 
 ## Slice 6: Frontend (`frontend/`)
 
-- [ ] `npm install @azure/msal-browser@^5.31.2` (lockfile updated).
-- [ ] `src/main.ts`: on `/redirect`, dynamically import `@azure/msal-browser/redirect-bridge` and call `broadcastResponseToMainFrame()`; Angular never starts there. The SWA navigation fallback already serves `/redirect`.
-- [ ] `app-config.ts`: the new config shape.
-- [ ] `auth/auth.service.ts`: `PublicClientApplication` with `initialize`, `handleRedirectPromise`, login and logout by redirect, `redirectUri = origin + "/redirect"`. `getToken()` tries silent first, then falls back to a redirect. Sign-in is off when `clientId` is empty.
-- [ ] `auth/auth.interceptor.ts`: a Bearer token only for `<apiBaseUrl>/api/` routes other than products.
-- [ ] `analytics/analytics.service.ts`: injects gtag.js only when there is an ID. Events:
-  - `view_item_list`, `add_to_cart`, `begin_checkout`;
-  - `purchase` (transaction_id = the order id, value, USD);
-  - the custom event `download_receipt` (`order_id` = the order id), fired when "Download receipt" is clicked.
-
-  Never a user ID in any event.
-- [ ] One page, no routes: no `provideRouter`, no `app.routes.ts` (`/redirect` stays the bridge in `main.ts`).
-  - `app.ts`/`app.html`: a header with the title, sign in/out, and the API status line.
-  - `products/product-grid.ts`: the grid with "Add to cart". Signed-out users are sent to sign in first.
-  - `cart/cart-sidebar.ts`: lines with +/−/remove, each sending the whole cart with `PUT /api/cart` (the API has no per-item routes), the total, "Checkout", and the "My orders" list. Show the 400's `message` (e.g. at most 10 per product).
-- [ ] "My orders" in the sidebar:
-  - loads `GET /api/orders` when signed in, and again after checkout;
-  - each row shows `createdAt`, `itemCount`, `total` and the status; `FAILED` reads "Order failed, no receipt";
-  - while any order is `RECEIPT_PENDING`, polls every 2 s. It stops when none is pending, or after 60 s, then shows "Receipt not ready yet, reload later";
-  - a `RECEIPT_READY` order shows "Download receipt": `GET /api/orders/{id}/receipt`, then `download_receipt`, then `location.assign(url)`. That goes through an injectable location wrapper, so tests can check it; not `window.open`.
-- [ ] `shop-api.ts` (types and calls). `public/config.json`: the new shape, with empty values.
-- [ ] Tests (Vitest fake timers for the polling):
-  - the interceptor adds the token only on cart and orders calls;
-  - analytics: no script without an ID; events with one, including `download_receipt` with `order_id` and no user ID;
-  - the grid renders the products; add to cart updates the sidebar;
-  - checkout posts, fires `begin_checkout` and `purchase`, and starts polling; polling stops on `RECEIPT_READY` and after 60 s;
-  - "Download receipt" calls the receipt route, then `location.assign` with the URL;
-  - the existing App tests still pass;
-  - `ng build` stays within the budget.
-- [ ] CLAUDE.md → Commands: signing in on the laptop needs your own values in `public/config.json`, never committed.
+- [x] `npm install @azure/msal-browser@^5.31.2`: the lockfile adds only `@azure/msal-browser` 5.31.2 and `@azure/msal-common` 16.18.0.
+- [x] `src/startup.ts` + `main.ts`: on exactly `/redirect`, dynamically import `@azure/msal-browser/redirect-bridge` and call `broadcastResponseToMainFrame()`; Angular never starts there (no config.json, no MSAL instance).
+  - Checked in the 5.31.2 source: for a redirect flow the bridge stores the answer in sessionStorage and goes back to the page that started the sign-in, where `handleRedirectPromise()` reads it; for silent renewal (hidden iframe) it posts the answer over a `BroadcastChannel`. So one `/redirect` page serves both.
+  - `staticwebapp.config.json` unchanged: the navigation fallback serves `index.html` for `/redirect` (only paths with an extension are excluded), and no route sends `Cross-Origin-Opener-Policy`. A test pins both.
+- [x] `app-config.ts`: `{apiBaseUrl, entra: {tenantId, clientId, apiScope}, ga4MeasurementId}`; a missing field counts as empty. One initializer: load config.json, then `AuthService.init`, then `Analytics.init`.
+- [x] `auth/auth.service.ts` (signals): `PublicClientApplication` (through the `MSAL_FACTORY` token, faked in tests) with authority `https://login.microsoftonline.com/<tenant>`, `redirectUri = origin + "/redirect"`, `postLogoutRedirectUri = origin + "/"`, the default sessionStorage cache; `initialize`, `handleRedirectPromise`, the active account. `signIn` = `loginRedirect` with the API scope, `signOut` = `logoutRedirect`, `token()` = `acquireTokenSilent`, then `acquireTokenRedirect` on `InteractionRequiredAuthError`. Off when the Entra values are empty.
+- [x] `auth/auth.interceptor.ts` (functional): the bearer token only for `<apiBaseUrl>/api/cart` and `<apiBaseUrl>/api/orders[/…]`.
+- [x] `analytics/analytics.service.ts`: with no ID, nothing (no script, no `dataLayer`). With one: `gtag.js` added at run time, `add_to_cart`, `purchase`, `download_receipt` (see "Changed in Slice 6").
+- [x] One page, no router (`app.config.ts` has no `provideRouter`):
+  - `app.ts`/`app.html`: header (Cloudshop, the user's name, Sign in / Sign out or "Sign-in not configured"), the grid, the sidebar, the API status line in the footer. Signed in at start → load the cart and the orders.
+  - `products/product-grid.ts`: thumbnail, title, price, "Add to cart".
+  - `cart/cart.store.ts` + `cart/cart-sidebar.ts`: −/+/remove, each a whole-cart `PUT /api/cart`, the page shows the API's answer; total; Checkout; the API's 400 `message`. Buttons wait while a request runs.
+  - `orders/orders.store.ts` + `orders/order-list.ts`: "My orders" (date, item count, total, status); polling 5 s × 24 while any order is `RECEIPT_PENDING`, restarted after each checkout; "Download receipt" → `GET /api/orders/{id}/receipt` → `download_receipt` → `BrowserLocation.assign(url)`.
+  - `shop/shop-api.ts` (types and calls), `shop/browser-location.ts`. All CSS in `styles.css` (`app.css` removed).
+- [x] `public/config.json`: the new shape, `http://localhost:8080` and empty strings.
+- [x] `proxy.conf.mjs` (laptop only, no values): `/api` and `/health` → `$CLOUDSHOP_API_URL`, `Origin` dropped. Checked against the local container: a `PUT /api/cart` with `Origin: http://evil.test` gets 403 directly but the API's 401 through the proxy; `/redirect` serves `index.html`; 12 products come through.
+- [x] Tests (46, Vitest + jsdom; MSAL, gtag and the API faked; fake timers for the polling):
+  - `startup.spec.ts`: `/redirect` runs only the bridge; `/`, `/redirect/x`, `/redirects` only the app; the SWA fallback and no COOP header;
+  - `auth.interceptor.spec.ts`: the token on cart and order calls; none on products, `/health`, `config.json`, a DummyJSON image, Google; `needsToken` edge cases (`/api/cartx`, another host, an empty base URL);
+  - `auth.service.spec.ts`: off without values; the MSAL config; the redirect result signs in; `loginRedirect` with the scope; silent token; the redirect fallback; a failed redirect answer keeps sign-in usable;
+  - `analytics.service.spec.ts`: nothing without an ID; the script; the three events with their exact params and no user data (the order's `customerName` never appears);
+  - `product-grid.spec.ts`: the grid; add to cart sends `{items:[{productId,quantity:1}]}` (no price), the sidebar shows the API's answer, `add_to_cart`; a second add sends quantity 2; a 400 shows its message; signed out sends nothing and asks to sign in;
+  - `cart-sidebar.spec.ts`: checkout posts, sends `purchase` with the order id, reloads the cart and "My orders"; a 502 keeps the cart and shows the message; +/− and remove;
+  - `order-list.spec.ts`: pending → a poll at 5 s (none at 4.999 s) → "Download receipt", then no more polls; 24 polls then "Receipt not ready yet, reload later"; `FAILED` shows "Failed" without polling; download → the receipt route → `download_receipt {order_id}` → `assign(url)`;
+  - `app.spec.ts`: heading, "Sign-in not configured", footer ok / unreachable, Sign in, signed in (name, cart and orders loaded, Sign out); `applyConfig`.
+  - Broken on purpose, they fail: the token for all `/api/` (2 tests), a 2 s poll (4), `/redirect` not recognised (1).
+- [x] `npm ci`, `ng test --watch=false`, `ng build`: pass. **Initial bundle 487.04 kB** raw (122.9 kB transferred), under the 500 kB warning; budget unchanged. The bridge is a 1.2 kB lazy chunk.
+- [x] CLAUDE.md → Commands: the config shape, the bundle size, and pointing a local `ng serve` at the cloud API without committing (skip-worktree + the proxy).
+- [ ] By hand (no headless browser on the laptop): `ng serve` against the local container: 12 products, "Sign-in not configured", the notice on Add to cart, "API status: ok" in the footer.
 
 ## Slice 7: Workflows (`.github/workflows/`)
 
@@ -476,13 +484,11 @@ No token or a bad one → 401; a valid token without the scope → 403 `insuffic
   - `/api/me` gives 401;
   - `/api/cart` gives 401 without a token (with one and no Cosmos: 404).
 - **Lambda**: `cd functions/receipt && ./mvnw verify`, twice: the same `receipt.jar` SHA-256.
-- **Frontend**: `npm ci && npx ng test --watch=false && npx ng build`. `ng serve` against the local container shows the one page with the product grid; the cart sidebar asks you to sign in.
+- **Frontend**: `npm ci && npx ng test --watch=false && npx ng build` (no budget warning). `ng serve` against the local container shows the one page with the product grid; the sidebar says "Sign-in not configured" (empty Entra values).
 
 ## Later slices / later steps
 
 Add here anything noticed during Step 4 that belongs to a later slice or step.
-
-- Slice 6: products have only `id`, `title`, `price` and `thumbnail` (no description or category); the grid shows those.
 
 - Step 5: after `terraform destroy` the vault stays soft-deleted for 7 days (no purge, F2). The Secrets Manager secret is deleted at once (`recovery_window_in_days = 0`).
 - Dependabot (from Step 2): cover both Maven BOMs, the reactor-bom override and npm.

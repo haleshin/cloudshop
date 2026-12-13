@@ -96,11 +96,17 @@ Lambda (`functions/receipt/`):
 - One log line per order, read by the deploy's smoke test: `callback=<status> order=<id> receipt=receipts/<id>.pdf`, or `callback=error order=<id> receipt=… cause=<class>`. 2xx done; 4xx logged as an error, not retried; 5xx or a timeout (20 s) throws, so S3's async invoke retries.
 - `./mvnw dependency:tree`: AWS SDK 2.60.4 (the backend's BOM) with only `url-connection-client`; no Apache or Netty client may appear.
 
-Frontend (`frontend/`, Node 24, Angular 22.3):
+Frontend (`frontend/`, Node 24, Angular 22.3, `@azure/msal-browser` 5.31.2):
 - `cd frontend && npm ci`: install exactly what `package-lock.json` says.
-- `npx ng test --watch=false`: unit tests, headless (Vitest + jsdom, no browser needed).
-- `npx ng build`: production build into `dist/frontend/browser` (includes `config.json` and `staticwebapp.config.json`).
-- `npx ng serve`, then open http://localhost:4200. Start the backend container first; `public/config.json` points the page at `http://localhost:8080`.
+- `npx ng test --watch=false`: unit tests, headless (Vitest + jsdom, no browser needed). MSAL, gtag and the API are faked (`src/testing/fakes.ts`, `HttpTestingController`); the receipt polling uses Vitest fake timers.
+- `npx ng build`: production build into `dist/frontend/browser` (includes `config.json` and `staticwebapp.config.json`). Initial bundle 487 kB (budget warning at 500 kB; MSAL is most of it). The `/redirect` bridge is a 1 kB lazy chunk.
+- `config.json`: `{apiBaseUrl, entra: {tenantId, clientId, apiScope}, ga4MeasurementId}`. The committed `public/config.json` has `http://localhost:8080` and empty strings: the page says "Sign-in not configured" and sends no analytics (no gtag.js at all). The deploy job writes the real file.
+- `/redirect` (the SPA redirect URI) runs only MSAL's redirect bridge (`src/startup.ts`); Angular never starts there. The token goes only to `<apiBaseUrl>/api/cart` and `/api/orders[/…]` (`auth/auth.interceptor.ts`).
+- `npx ng serve`, then open http://localhost:4200. Start the backend container first (its default CORS origin is `http://localhost:4200`); `public/config.json` points the page at `http://localhost:8080`. Products show; the cart needs sign-in, so it stays off locally.
+- Against the cloud API from the laptop (sign-in works: `http://localhost:4200/redirect` is a registered redirect URI). The API's CORS allows only the SWA origin, so go through the dev-server proxy, and keep the values out of Git:
+  1. `git update-index --skip-worktree frontend/public/config.json`, then set `"apiBaseUrl": ""` and the Entra values from the Azure outputs (`tenant_id`, `web_client_id`, `api_scope`) in it. Leave `ga4MeasurementId` empty.
+  2. `cd frontend && CLOUDSHOP_API_URL=https://<api fqdn> npx ng serve --proxy-config proxy.conf.mjs`. `proxy.conf.mjs` forwards `/api` and `/health` and drops the browser's `Origin` header, so the API sees no CORS request. It holds no values.
+  3. Undo: `git checkout frontend/public/config.json && git update-index --no-skip-worktree frontend/public/config.json`.
 
 Azure stack (`infra/azure/`):
 - `terraform fmt -check -recursive infra`, then in `infra/azure`: `terraform init -backend=false && terraform validate`.
