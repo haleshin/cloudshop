@@ -30,6 +30,7 @@ Added during planning:
 - **The probe key matches the trigger** (`orders/` + `.json`), so every probe invokes the receipt Lambda. That is accepted: in Step 3 the Lambda is a no-op, and it means each deploy also exercises the S3 → Lambda trigger. **Step 4's Lambda must skip `orders/federation-probe.json`** until the probe is removed, or it would build a receipt for it. The trigger keeps `filter_suffix = ".json"`: only order files start the Lambda, never receipts.
 - **Bucket lifecycle**: every object expires after 90 days, and incomplete multipart uploads are aborted after 1 day. No versioning (order and receipt keys are unique and written once). `force_destroy = true`, so Step 5's `terraform destroy` removes the bucket with its objects.
 - **The probe also proves least privilege**: after the write, it reads the same object back, and that read **must** be denied.
+- **The probe reports errors in its response**: a 502 carries the exception's class and message (and its root cause), so the deploy log shows why the chain broke. These hold identifiers (account ID, role ARN), never tokens or keys; the repo and its logs are public anyway, and Step 4 removes the probe.
 - **The role ARN and bucket name cross between the stacks by naming convention**, not through state. A `check` block in the AWS stack warns if the two sides disagree.
 - **No Netty in the API**: the Azure SDK uses the JDK HttpClient and the AWS SDK its default Apache client. One HTTP stack less in the image, and a shorter cold start.
 - **The API's env vars start with `APP_AWS_`, never `AWS_`**: `AWS_ROLE_ARN` would switch on the SDK's own web-identity provider, which expects a token file. The identity's client ID is the exception: it uses `AZURE_CLIENT_ID`, the Azure SDK's standard name, bound to `app.azure.client-id`. It is not an `AWS_` name, so it can't switch on the AWS SDK's web-identity provider, and it isn't AWS config: Step 4's Cosmos client uses the same identity.
@@ -41,7 +42,7 @@ Added during planning:
 | F1 | A v1 app-only token from a managed identity has `iss = https://sts.windows.net/<tenant>/`, `aud` = **the resource string that was requested**, and `sub` = `oid` = the identity's object ID (`principal_id`). | `aud` is `api://<client ID>` only if the API asks for scope `api://<client ID>/.default`. Asked with the bare GUID, `aud` is the GUID, and STS refuses the token. | The API takes the URI from `APP_AWS_TOKEN_AUDIENCE`, and a unit test checks the scope string. |
 | F2 | The identifier URI contains the app's own client ID. | `identifier_uris` on `azuread_application` would refer to itself. | A separate `azuread_application_identifier_uri` resource (the documented pattern in azuread 3.10). |
 | F3 | Before the first Step 3 deploy, the Azure state has no `aws_federation_audience` output. | The first PR plan and the laptop AWS plan can't know the real audience. | `terraform_remote_state` `defaults` uses the placeholder `api://00000000-0000-0000-0000-000000000000`, and the `check` block warns while it is in use. The deploy applies Azure first, so it always gets the real value. |
-| F4 | The probe sits on the public ingress and is on in prod. | Anyone could call it to write objects. | Rate limit, a single overwritten key (see Decisions). Step 4 removes the probe. |
+| F4 | The probe sits on the public ingress and is on in prod. | Anyone could call it to write objects. | Rate limit, a single overwritten key (see Decisions). Error bodies name the exception, never a token. Step 4 removes the probe. |
 | F5 | Entra apps take no key/value tags: their `tags` are behaviour flags. | The five-tag rule can't be met literally there. | The five tags go into `notes` on the app and on the service principal. |
 | F6 | A new service principal can take a few minutes before managed-identity tokens for it work (AADSTS500011), and a new IAM role a few seconds. | The first probe may fail. | The smoke test retries 18 × 10 s. |
 
@@ -70,7 +71,7 @@ Residual risk: Graph's exact behaviour is proven only by the first PR plan (read
 | azuread | `~> 3.0`, locked at 3.10.0 (newest 3.x, the same as the bootstrap lock) |
 | azurerm / aws | unchanged: 4.81.0 / 6.75.0 (still the newest) |
 | AWS SDK for Java 2.x | BOM `software.amazon.awssdk:bom` 2.60.4: `sts`, `s3` (exclude `netty-nio-client`; the default `apache5-client` stays) |
-| Azure SDK for Java | BOM `com.azure:azure-sdk-bom` 1.3.10: `azure-identity` 1.19.0 (azure-core 1.61.0, msal4j 1.26.0), with `azure-core-http-netty` excluded and `azure-core-http-jdk-httpclient` 1.3.0 added. |
+| Azure SDK for Java | BOM `com.azure:azure-sdk-bom` 1.3.10: `azure-identity` 1.19.0 (azure-core 1.61.0, msal4j 1.26.0), with `azure-core-http-netty` excluded and `azure-core-http-jdk-httpclient` 1.3.0 added. Newer standalone releases exist (identity 1.19.1, jdk-httpclient 1.4.0); the BOM's tested set wins. azure-core brings Jackson 2 (`com.fasterxml`), next to Spring Boot's Jackson 3 (`tools.jackson`): different packages, no clash |
 
 Netty would have matched anyway (Azure wants 4.2.19, Spring Boot 4.2.0 manages 4.2.20). It is left out for the image size and the cold start, not because of a conflict.
 
@@ -174,30 +175,39 @@ No region env var: `app.aws.region` is `eu-central-1` in `application.yaml`.
 
 ## Slice 3: Backend (`backend/`)
 
-- [ ] `pom.xml`: import both BOMs. Add `sts` and `s3` (exclude `netty-nio-client`), and `azure-identity` (exclude `azure-core-http-netty`) + `azure-core-http-jdk-httpclient`.
-- [ ] `.../aws/AwsProperties.java`: record `(tokenAudience, roleArn, region, bucket)`, prefix `app.aws`.
-- [ ] `.../azure/AzureProperties.java`: record `(clientId)`, prefix `app.azure`. The API's managed identity, not AWS config: Step 4's Cosmos client uses it too.
-- [ ] `.../aws/WebIdentityRequestSupplier.java`: `Supplier<AssumeRoleWithWebIdentityRequest>`. It gets a token for `tokenAudience + "/.default"` from a `TokenCredential` and builds the request (role ARN, session name `cloudshop-api`).
-- [ ] `.../aws/AwsConfig.java`: only when `app.aws.role-arn` is set. Beans: `ManagedIdentityCredential` (client ID from `AzureProperties`), `StsClient` (region, anonymous credentials), `StsAssumeRoleWithWebIdentityCredentialsProvider` (`refreshRequest` = the supplier), `S3Client`. Without the property (laptop, tests) the app starts with no AWS beans.
-- [ ] `.../probe/AwsProbeController.java`: only when `app.probe.enabled=true`. `POST /internal/probe/aws`:
-  1. `PutObject` `orders/federation-probe.json` (`{"probe":true,"createdAt":"…"}`, `application/json`), overwriting the previous probe. The key matches the trigger, so the (no-op) Lambda runs for it.
-  2. `GetObject` on the same key **must be denied** (403): the role can write orders but can't read them.
-  3. Answers: 200 `{"status":"ok","bucket":…,"key":…,"readBackDenied":true}`. A failed STS or S3 call: 502 `{"status":"error","step":…,"code":…}`, with the details in the log only. A read that succeeds: 500 `{"status":"error","step":"least-privilege"}`. A second call within 5 s: 429.
-- [ ] `application.yaml`: `app.probe.enabled: false`, `app.aws.region: eu-central-1`, `app.azure.client-id: ${AZURE_CLIENT_ID:}`.
-- [ ] Tests:
-  - `WebIdentityRequestSupplierTest`: with `app.aws.token-audience` (`APP_AWS_TOKEN_AUDIENCE`) = `api://…`, a fake `TokenCredential` is asked for `api://…/.default`, and the request carries its token, the role ARN and the session name;
-  - `AwsProbeControllerTest` (`@WebMvcTest`, `@MockitoBean S3Client`): ok, 502, 500, 429;
+Package `io.github.haleshin.cloudshop`.
+
+- [x] `pom.xml`: both BOMs imported. `sts` and `s3` (each excluding `netty-nio-client`), `azure-identity` (excluding `azure-core-http-netty`) + `azure-core-http-jdk-httpclient`. `dependency:tree`: no Netty.
+- [x] `application.yaml`: `app.aws.region: eu-central-1`, `app.azure.client-id: ${AZURE_CLIENT_ID:}`, `app.probe.enabled: false`. `role-arn`, `bucket` and `token-audience` come only from the `APP_AWS_*` env vars. `@ConfigurationPropertiesScan` on the application class.
+- [x] `azure/AzureProperties.java`: record `(clientId)`, prefix `app.azure`. The API's managed identity, not AWS config: Step 4's Cosmos client uses it too.
+- [x] `aws/AwsProperties.java`: record `(region, roleArn, bucket, tokenAudience)`, prefix `app.aws`.
+- [x] `aws/ConditionalOnAwsRole.java`: beans exist only when `app.aws.role-arn` is set and not blank. No role ARN (laptop, tests): no AWS beans at all.
+- [x] `aws/WebIdentityRequestSupplier.java`: on every refresh, a fresh Entra token for `<tokenAudience>/.default`, then the request with the role ARN, session `cloudshop-api` and 3600 s. Never logs the token. In SDK 2.60.4 the builder's `refreshRequest(Supplier<AssumeRoleWithWebIdentityRequest>)` takes it as is.
+- [x] `aws/AwsConfig.java`: `ManagedIdentityCredential` (client ID from `AzureProperties`); `webIdentityStsClient` (anonymous credentials, because AssumeRoleWithWebIdentity is unsigned; `autowireCandidate = false`, so nothing else can inject it); `StsAssumeRoleWithWebIdentityCredentialsProvider`; `S3Client` and a federated `StsClient`. Fails at startup if the bucket, audience or client ID is blank. Credentials are lazy, so startup makes no cloud call.
+- [x] `aws/CredentialsRefreshLogger.java`: an SDK interceptor on the swap's STS client. On each refresh it logs the assumed role and the expiry, nothing else.
+- [x] `files/S3FileStore.java`: `putJson(key, bytes)`, `Content-Type: application/json`, returns the ETag. Step 4 adds presigning.
+- [x] `probe/AwsProbeController.java`: only when `app.probe.enabled=true`. `POST /internal/probe/aws`:
+  1. A second call within 5 s gets 429 before any cloud call.
+  2. `sts:GetCallerIdentity` with the federated credentials gives `assumedRole`.
+  3. `PutObject` `orders/federation-probe.json` (`{"probe":"federation","at":"<ISO instant>"}`), overwriting the previous probe. The key matches the trigger, so the (no-op) Lambda runs for it.
+  4. `GetObject` on the same key **must be denied** (403): the role can write orders but can't read them.
+  5. Answers: 200 `{"status":"ok","assumedRole","bucket","key","etag","readBackDenied":true}`. Any Azure or AWS error: 502 `{"status":"error","error":<class>,"message":…,"cause":"<root class>: <message>"}` (the cause only if there is one). A read that succeeds: 500 `{"status":"error","error":"LeastPrivilegeViolation",…}`. Too soon: 429 `{"status":"error","error":"TooManyRequests",…}`.
+- [x] Tests (16, none calls Azure or AWS):
+  - `WebIdentityRequestSupplierTest`: a fake `TokenCredential` is asked for `api://…/.default` (F1); the request carries its token, the role ARN, `cloudshop-api` and 3600; each refresh gets a new token;
+  - `AwsConfigTest`: with dummy values the federated beans start (only the federated `StsClient` can be injected); a blank role ARN creates nothing; a missing bucket fails at startup;
+  - `AwsProbeControllerTest` (`@WebMvcTest`, `@MockitoBean` `StsClient` and `S3Client`, a hand-moved clock): 200 (and the put's key, bucket, content type and body), 502 from STS with its cause, 502 from a denied put, 500, 429;
   - `AwsProbeDisabledTest`: 404 without the flag;
-  - `CloudshopApplicationTests`: the context starts without any `app.aws.*`.
-- [ ] No Dockerfile change. Check that the image still starts and answers `/health` (`docker run`).
-- [ ] CLAUDE.md → Commands: `curl -X POST localhost:8080/internal/probe/aws` (404 on the laptop unless the flag is set).
+  - `CloudshopApplicationTests`: the full context starts without any `app.aws.*` and has no Azure or AWS bean.
+- [x] No Dockerfile change. The image builds; with no env vars `/health` is UP and the probe is 404. With dummy `APP_AWS_*`/`AZURE_CLIENT_ID` and the flag on, `/health` is UP at once and the probe answers 502 `ClientAuthenticationException` (cause `ConnectException`: there is no managed-identity endpoint on a laptop; the SDK retries IMDS for about 85 s first).
+- [x] checkov: 0 failed, 23 skipped (unchanged).
+- [x] CLAUDE.md → Commands: the probe and the AWS env vars.
 
 ## Slice 4: Workflows (`.github/workflows/`)
 
 - [ ] `pr.yml` (job `plan`) and `deploy.yml` (job `deploy`) env: `TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}`, `TF_VAR_deploy_principal_id: ${{ vars.AZURE_GH_DEPLOY_PRINCIPAL }}`.
 - [ ] `deploy.yml`: also read the AWS output `files_bucket`. New step after the Lambda invoke, "Smoke test - API writes to S3 through federation":
-  - `POST $API_URL/internal/probe/aws`, up to 18 tries 10 s apart; 429 and 5xx count as "try again";
-  - passes on `status == "ok"`, `readBackDenied == true`, `bucket ==` that output, and `key == "orders/federation-probe.json"`;
+  - `POST $API_URL/internal/probe/aws`, up to 18 tries 10 s apart, each with a curl timeout (`-m 30`); 429 and 502 count as "try again", but a 500 `LeastPrivilegeViolation` fails at once (waiting won't fix the role's policy);
+  - passes on `status == "ok"`, `readBackDenied == true`, `bucket ==` that output, `key == "orders/federation-probe.json"`, and `assumedRole` containing `:assumed-role/cloudshop-app-api/cloudshop-api`;
   - prints each response (it holds no secrets).
 - [ ] actionlint clean; checkov 0 failed.
 

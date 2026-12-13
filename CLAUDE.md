@@ -74,6 +74,8 @@ Backend (`backend/`):
 - `cd backend && ./mvnw verify`: compile, run the tests, build `target/cloudshop-api-*.jar`. The wrapper downloads Maven 3.10.2 on first use (checksum-verified).
 - `docker build -t cloudshop-api:dev backend`: build the image (run from the repo root).
 - `docker run --rm -p 8080:8080 cloudshop-api:dev`, then `curl localhost:8080/health` → `{"status":"UP"}`. Set CORS origins with `-e APP_CORS_ALLOWED_ORIGINS=https://a.example,https://b.example`.
+- AWS: without `APP_AWS_ROLE_ARN` the app has no Azure or AWS beans (laptop, tests). In the cloud it also needs `APP_AWS_BUCKET`, `APP_AWS_TOKEN_AUDIENCE` and `AZURE_CLIENT_ID`, or it fails at startup. Never name these `AWS_*` (see `docs/step-3-federation.md`).
+- `curl -X POST localhost:8080/internal/probe/aws`: the Step 3 federation probe. 404 unless `APP_PROBE_ENABLED=true`. On the laptop, even with dummy `APP_AWS_*` values, it can only answer 502 (no managed identity there).
 
 Lambda (`functions/receipt/`):
 - `cd functions/receipt && ./mvnw verify`: compile, run the tests, build the shaded jar `target/receipt.jar` (handler `io.github.haleshin.cloudshop.receipt.ReceiptHandler::handleRequest`). The jar is reproducible: the same sources give the same SHA-256.
