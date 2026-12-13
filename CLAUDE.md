@@ -4,10 +4,10 @@ CSE415 (Fundamentals of Cloud Computing) term project, solo, by Ozan. A delibera
 
 ## Where we are
 
-- Done: Step 0 (accounts, budgets) and Step 1 (bootstrap stacks in `infra/bootstrap/`, GitHub OIDC smoke test).
-- Now: **Step 2, walking skeleton**. Done when a merge to `main` deploys, through the pipeline only: a hello-world Angular page (Static Web Apps), a Spring Boot `GET /health` API (Container Apps), and a no-op Java 21 Lambda.
-- The working plan and checklist for this step: `docs/step-2-walking-skeleton.md`. Tick items there as slices finish.
-- Later steps (do NOT build yet): 3) the API gets AWS credentials through Entra federation and writes to S3; 4) products from DummyJSON, Entra sign-in, cart in Cosmos DB, checkout -> order JSON in S3 -> Lambda builds a PDF receipt -> callback to the API, GA4 events; 5) README, video, `terraform destroy`.
+- Done: Step 0 (accounts, budgets), Step 1 (bootstrap stacks in `infra/bootstrap/`, GitHub OIDC smoke test), Step 2 (walking skeleton: Angular page on Static Web Apps, Spring Boot `GET /health` on Container Apps, no-op Java 21 Lambda, all deployed by the pipeline; runbook `docs/step-2-walking-skeleton.md`).
+- Now: **Step 3, federation**. Done when a merge to `main` deploys, through the pipeline only: an Entra app `cloudshop-aws-federation`, an AWS OIDC provider for Entra and the role `cloudshop-app-api`, the bucket `cloudshop-app-files-<account ID>` whose `orders/*.json` uploads trigger the (still no-op) receipt Lambda, and an API that writes to that bucket with credentials from the federation (no stored keys), proven by the deploy's `POST /internal/probe/aws` smoke test. Four slices: 1 `infra/azure`, 2 `infra/aws`, 3 `backend`, 4 workflows.
+- The working plan and checklist for this step: `docs/step-3-federation.md`. Tick items there as slices finish.
+- Later steps (do NOT build yet): 4) products from DummyJSON, Entra sign-in, cart in Cosmos DB, checkout -> order JSON in S3 -> Lambda builds a PDF receipt -> callback to the API, GA4 events; 5) README, video, `terraform destroy`.
 
 ## Ground rules
 
@@ -51,6 +51,7 @@ docs/                    one runbook per step
 - AWS IAM roles must be named `cloudshop-app-*` and set `permissions_boundary` to the boundary ARN (GitHub variable `AWS_APP_BOUNDARY_ARN`). Buckets `cloudshop-app-*`, secrets `cloudshop-*`. Anything else is outside the boundary or the deploy role.
 - Tags on everything: `project = "cloudshop"`, `environment = "prod"`, `owner = "ozan"`, `course = "cse415"`, `managed-by = "terraform"`.
 - Cost: scale to zero (Container Apps min replicas 0), short log retention, no NAT/VPN gateways, no VNets/VPCs, no Lambda in a VPC.
+- The S3 trigger on `cloudshop-app-files-*` must keep `filter_prefix = "orders/"` and `filter_suffix = ".json"`. Real orders are `orders/<id>.json`. The Step 3 smoke-test probe writes the fixed key `orders/federation-probe.json` (overwritten each call), which also starts the receipt Lambda, so the Lambda must skip that key until Step 4 removes the probe.
 
 ## Terraform wiring
 
@@ -73,6 +74,8 @@ Backend (`backend/`):
 - `cd backend && ./mvnw verify`: compile, run the tests, build `target/cloudshop-api-*.jar`. The wrapper downloads Maven 3.10.2 on first use (checksum-verified).
 - `docker build -t cloudshop-api:dev backend`: build the image (run from the repo root).
 - `docker run --rm -p 8080:8080 cloudshop-api:dev`, then `curl localhost:8080/health` → `{"status":"UP"}`. Set CORS origins with `-e APP_CORS_ALLOWED_ORIGINS=https://a.example,https://b.example`.
+- AWS: without `APP_AWS_ROLE_ARN` the app has no Azure or AWS beans (laptop, tests). In the cloud it also needs `APP_AWS_BUCKET`, `APP_AWS_TOKEN_AUDIENCE` and `AZURE_CLIENT_ID`, or it fails at startup. Never name these `AWS_*` (see `docs/step-3-federation.md`).
+- `curl -X POST localhost:8080/internal/probe/aws`: the Step 3 federation probe. 404 unless `APP_PROBE_ENABLED=true`. On the laptop, even with dummy `APP_AWS_*` values, it can only answer 502 (no managed identity there).
 
 Lambda (`functions/receipt/`):
 - `cd functions/receipt && ./mvnw verify`: compile, run the tests, build the shaded jar `target/receipt.jar` (handler `io.github.haleshin.cloudshop.receipt.ReceiptHandler::handleRequest`). The jar is reproducible: the same sources give the same SHA-256.
@@ -91,12 +94,12 @@ Azure stack (`infra/azure/`):
 
 AWS stack (`infra/aws/`):
 - In `infra/aws`: `terraform init -backend=false && terraform validate`.
-- tflint: the same Docker command as for the Azure stack, run in `infra/aws` (aws rule set 0.50.0). checkov: see "Repo-wide checks" (8 inline skips here, each with a reason).
+- tflint: the same Docker command as for the Azure stack, run in `infra/aws` (aws rule set 0.50.0). checkov: see "Repo-wide checks" (12 inline skips here, each with a reason: 8 in `lambda.tf`, 4 in `storage.tf`).
 - A real plan is run by Ozan only: "Run a plan from your laptop (AWS)" in `docs/step-2-walking-skeleton.md`.
 - `terraform fmt -check -recursive infra` also flags the gitignored `infra/bootstrap/aws/terraform.tfvars` on the laptop; CI never sees that file.
 
 Repo-wide checks (run from the repo root; `pr.yml` job `iac` runs the same, with the images pinned by digest):
-- checkov: `docker run --rm -v "$PWD":/tf:ro -w /tf bridgecrew/checkov:3.4.14 --config-file .checkov.yaml`. Scans Terraform (both stacks and the bootstrap), the Dockerfile and the workflows. Expected: 0 failed, 19 skipped, all inline with a reason. Never add repo-wide skips to `.checkov.yaml`.
+- checkov: `docker run --rm -v "$PWD":/tf:ro -w /tf bridgecrew/checkov:3.4.14 --config-file .checkov.yaml`. Scans Terraform (both stacks and the bootstrap), the Dockerfile and the workflows. Expected: 0 failed, 23 skipped, all inline with a reason. Never add repo-wide skips to `.checkov.yaml`.
 - actionlint (with shellcheck for the `run:` scripts): `docker run --rm -v "$PWD":/repo:ro -w /repo rhysd/actionlint:1.7.12 -color`. Expected: no output. It doesn't know every action's inputs (e.g. `Azure/static-web-apps-deploy`): check those against the pinned `action.yml`.
 - Pin a new action: `git ls-remote https://github.com/<owner>/<repo> refs/tags/<tag> 'refs/tags/<tag>^{}'`. Use the `^{}` (peeled) commit if present, and write `@<sha> # <tag>`.
 

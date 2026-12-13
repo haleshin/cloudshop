@@ -128,6 +128,8 @@ jobs:
       TF_VAR_lambda_jar_path: ../../functions/receipt/target/receipt.jar
       TF_VAR_azure_tfstate_account: ${{ vars.AZURE_TFSTATE_ACCOUNT }}
       TF_VAR_azure_tfstate_container: ${{ vars.AZURE_TFSTATE_CONTAINER }}
+      TF_VAR_deploy_principal_id: ${{ vars.AZURE_GH_DEPLOY_PRINCIPAL }}
+      TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -276,6 +278,68 @@ jobs:
           done
           echo "::error::$API_URL/health did not answer UP"
           exit 1
+
+      # Proves the whole chain on every deploy: the API's managed identity gets an Entra
+      # token, swaps it at AWS STS for the cloudshop-app-api role, writes
+      # orders/federation-probe.json, and is denied reading it back (only a 200 carries
+      # assumedRole and etag). The new revision, the Entra service principal and the IAM
+      # role can each take a minute to settle: up to 12 tries, 10 s apart. A readable
+      # read-back (500 LeastPrivilegeViolation) fails at once: waiting won't fix a policy.
+      # That key also starts the receipt Lambda. Its log line is only a warning if missing:
+      # CloudWatch delivery can lag, and the probe itself has already passed.
+      - name: Smoke test - Azure to AWS federation
+        env:
+          API_URL: ${{ steps.azure.outputs.api_url }}
+          FUNCTION_NAME: ${{ steps.aws.outputs.function_name }}
+        run: |
+          start_ms=$(date +%s%3N) # CloudWatch counts in milliseconds
+          body="$RUNNER_TEMP/probe-body.json"
+          passed=false
+          for try in $(seq 1 12); do
+            rm -f "$body"
+            code=$(curl --silent --show-error --max-time 30 --request POST \
+                     --output "$body" --write-out '%{http_code}' \
+                     "$API_URL/internal/probe/aws") || code="000"
+            echo "Try $try: HTTP $code"
+            if [ -s "$body" ]; then
+              cat "$body"
+              echo
+            fi
+            if jq -e '((.assumedRole // "") | contains(":assumed-role/cloudshop-app-api/"))
+                      and ((.etag // "") != "")' "$body" > /dev/null 2>&1; then
+              passed=true
+              break
+            fi
+            if jq -e '.error == "LeastPrivilegeViolation"' "$body" > /dev/null 2>&1; then
+              echo "::error::cloudshop-app-api can read orders/federation-probe.json back; it should only write orders/*. Retrying won't fix the policy."
+              exit 1
+            fi
+            if [ "$try" -lt 12 ]; then
+              sleep 10
+            fi
+          done
+          if [ "$passed" != true ]; then
+            echo "::error::$API_URL/internal/probe/aws did not prove the federation"
+            exit 1
+          fi
+          echo "Federation OK: $(jq -r '.assumedRole' "$body") wrote s3://$(jq -r '.bucket + "/" + .key' "$body")"
+
+          log_group="/aws/lambda/$FUNCTION_NAME"
+          for try in $(seq 1 12); do
+            if lines=$(aws logs filter-log-events --log-group-name "$log_group" \
+                         --start-time "$start_ms" --filter-pattern '"orders/federation-probe.json"' \
+                         --query 'events[].message' --output text) \
+               && [ -n "$lines" ]; then
+              echo "The receipt Lambda got the S3 event (try $try):"
+              echo "$lines"
+              exit 0
+            fi
+            echo "Try $try: no Lambda log line yet"
+            if [ "$try" -lt 12 ]; then
+              sleep 10
+            fi
+          done
+          echo "::warning::No log line for orders/federation-probe.json in $log_group within 2 minutes. The S3 -> Lambda trigger may be broken, or the logs are late."
 
       - name: Smoke test - SPA serves the new config.json
         env:

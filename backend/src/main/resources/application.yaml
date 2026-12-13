@@ -10,3 +10,13 @@ app:
   cors:
     # Comma-separated. Overridden in the cloud by the env var APP_CORS_ALLOWED_ORIGINS.
     allowed-origins: http://localhost:4200
+  azure:
+    # Client ID of the user-assigned identity id-cloudshop-api. Set in the cloud by AZURE_CLIENT_ID.
+    client-id: ${AZURE_CLIENT_ID:}
+  aws:
+    region: eu-central-1
+    # role-arn, bucket and token-audience come from APP_AWS_ROLE_ARN, APP_AWS_BUCKET and
+    # APP_AWS_TOKEN_AUDIENCE. Without a role ARN (laptop, tests) the app has no AWS beans.
+  probe:
+    # POST /internal/probe/aws. Step 3 only: on in the cloud (APP_PROBE_ENABLED=true), removed in Step 4.
+    enabled: false

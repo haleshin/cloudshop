@@ -48,7 +48,8 @@ resource "azurerm_monitor_diagnostic_setting" "env" {
 }
 
 # ---------------------------------------------------------------------------
-# The API. Its own identity is attached now and used from Step 3 (Entra -> AWS).
+# The API. Its own identity gets Entra tokens for cloudshop-aws-federation and
+# swaps them for AWS credentials (see aws-federation.tf): no stored keys.
 # ---------------------------------------------------------------------------
 resource "azurerm_user_assigned_identity" "api" {
   name                = "id-cloudshop-api"
@@ -83,6 +84,35 @@ resource "azurerm_container_app" "api" {
       env {
         name  = "APP_CORS_ALLOWED_ORIGINS"
         value = "https://${azurerm_static_web_app.web.default_host_name}"
+      }
+
+      # Federation to AWS. None of these is a secret: the API gets a token for
+      # the audience from its own identity and swaps it for AWS credentials.
+      # The names never start with AWS_: AWS_ROLE_ARN would switch on the AWS
+      # SDK's own web-identity provider, which expects a token file.
+      env {
+        name  = "AZURE_CLIENT_ID" # which managed identity to ask for tokens
+        value = azurerm_user_assigned_identity.api.client_id
+      }
+
+      env {
+        name  = "APP_AWS_ROLE_ARN"
+        value = local.aws_api_role_arn
+      }
+
+      env {
+        name  = "APP_AWS_BUCKET"
+        value = local.aws_files_bucket
+      }
+
+      env {
+        name  = "APP_AWS_TOKEN_AUDIENCE"
+        value = azuread_application_identifier_uri.aws_federation.identifier_uri
+      }
+
+      env {
+        name  = "APP_PROBE_ENABLED"
+        value = "true" # Step 3 only; Step 4 removes the probe
       }
 
       # A cold JVM at 0.25 vCPU is slow: allow up to 2 minutes (24 x 5 s) to start.
